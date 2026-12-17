@@ -109,5 +109,5 @@ cd relay && npm install && node server.js            # 中继（默认 8787；�
 
 - HarmonyOS 真机：`createMac` 只认摘要名；`updateSync` 可返回 null；WS 回调成功时 err=undefined。
 - DSH 插件：link 安装改代码后 set_plugin toggle 不重载模块（需 remove+install）；
-  命令注册必须 `ctx.inject(["commands"], …)`；peerDependencies/engines 用单一 `>=` 下限。
+  命令注册必须 `ctx.inject(["commands"], …)`；peerDependencies/engines 用单一区间 `>=下限 <0.4`。
 - 中继：`sid` 字段必须三处透传（转发/缓存/补发），否则去重退化误杀新连接首帧。

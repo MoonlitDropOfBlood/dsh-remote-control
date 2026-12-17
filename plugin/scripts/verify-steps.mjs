@@ -2150,6 +2150,230 @@ function eventsOf(sent, topic) {
   permBridge.dispose();
 }
 
+// ===========================================================================
+// 场景 11（DSH 0.3.0 兼容）：模型目录改走 modelController.catalog()；
+// 子代理取消改走 interruptByUser（新宿主已移除 interruptByParent）
+// ===========================================================================
+{
+  // ① 新宿主：sessionController 没有 modelCatalog → 读 ctx.modelController.catalog()
+  const relay = makeRelay();
+  const catalogCalls = [];
+  const sessionController = { async list() { return { items: [] }; } };
+  const modelController = {
+    async catalog() {
+      catalogCalls.push(1);
+      return {
+        default: { provider: "deepseek", model: "deepseek-chat", reasoningEffort: "high" },
+        routableProviders: ["deepseek"],
+        groups: [
+          {
+            id: "deepseek",
+            name: "DeepSeek",
+            models: [
+              {
+                id: "deepseek-chat",
+                name: "DeepSeek Chat",
+                reasoning: { efforts: [{ id: "high", name: "高" }], defaultEffort: "high" },
+              },
+            ],
+          },
+        ],
+        failures: [],
+      };
+    },
+  };
+  const ctx = makeCtx({ sessionController, modelController });
+  const bridge = makeBridge(ctx, relay);
+  bridge.attach();
+
+  await bridge.dispatch({ id: "mc-caps", type: "session.capabilities", ts: Date.now(), payload: {} });
+  const caps = lastResult(relay.sent, "mc-caps");
+  check(
+    "新宿主：无 sessionController.modelCatalog → 改读 modelController.catalog()",
+    catalogCalls.length === 1,
+    String(catalogCalls.length),
+  );
+  check(
+    "新宿主：模型目录拍平结果不变（id/efforts）",
+    caps?.value?.models?.[0]?.id === "deepseek/deepseek-chat" && caps?.value?.models?.[0]?.efforts?.[0]?.id === "high",
+    JSON.stringify(caps?.value?.models),
+  );
+  check(
+    "新宿主：defaultModelId 由 modelController 目录的 default 生成",
+    caps?.value?.defaultModelId === "deepseek/deepseek-chat",
+    JSON.stringify(caps?.value?.defaultModelId),
+  );
+  bridge.dispose();
+
+  // ② 旧方法存在时优先用它（不回退 modelController）
+  {
+    const r2 = makeRelay();
+    const mc2 = [];
+    const ctx2 = makeCtx({
+      sessionController: {
+        async modelCatalog() {
+          return { default: { provider: "p", model: "m" }, groups: [{ id: "p", models: [{ id: "m", name: "M" }] }] };
+        },
+      },
+      modelController: {
+        async catalog() {
+          mc2.push(1);
+          return { groups: [] };
+        },
+      },
+    });
+    const b2 = makeBridge(ctx2, r2);
+    b2.attach();
+    await b2.dispatch({ id: "mc-old", type: "session.capabilities", ts: Date.now(), payload: {} });
+    const c2 = lastResult(r2.sent, "mc-old");
+    check(
+      "旧宿主：sessionController.modelCatalog 仍优先（不调 modelController）",
+      mc2.length === 0 && c2?.value?.models?.[0]?.id === "p/m",
+      JSON.stringify(c2?.value?.models) + " calls=" + mc2.length,
+    );
+    b2.dispose();
+  }
+
+  // ③ 两条路都没有 / catalog 抛错 → 空目录，不报错
+  {
+    const r3 = makeRelay();
+    const b3 = makeBridge(makeCtx({ sessionController: { async list() { return { items: [] }; } } }), r3);
+    b3.attach();
+    await b3.dispatch({ id: "mc-none", type: "session.capabilities", ts: Date.now(), payload: {} });
+    const c3 = lastResult(r3.sent, "mc-none");
+    check(
+      "两条路都没有 → models 空目录（不报错）",
+      Array.isArray(c3?.value?.models) && c3.value.models.length === 0 && c3?.error === undefined,
+      JSON.stringify(c3),
+    );
+    b3.dispose();
+
+    const r4 = makeRelay();
+    const b4 = makeBridge(
+      makeCtx({
+        sessionController: { async list() { return { items: [] }; } },
+        modelController: {
+          async catalog() {
+            throw new Error("llm registry unavailable");
+          },
+        },
+      }),
+      r4,
+    );
+    b4.attach();
+    await b4.dispatch({ id: "mc-throw", type: "session.capabilities", ts: Date.now(), payload: {} });
+    const c4 = lastResult(r4.sent, "mc-throw");
+    check(
+      "modelController.catalog 抛错 → 空目录（capabilities 仍 ok）",
+      Array.isArray(c4?.value?.models) && c4.value.models.length === 0 && c4?.error === undefined,
+      JSON.stringify(c4),
+    );
+    b4.dispose();
+  }
+
+  // ④ 子代理取消：新宿主走 interruptByUser(childSessionId)，不再需要父会话
+  {
+    const r = makeRelay();
+    const calls = [];
+    const b = makeBridge(
+      makeCtx({
+        subagents: {
+          interruptByUser(childSessionId) {
+            calls.push(childSessionId);
+            return { accepted: true };
+          },
+        },
+      }),
+      r,
+    );
+    b.attach();
+    await b.dispatch({
+      id: "sc-new",
+      type: "session.subagentCancel",
+      ts: Date.now(),
+      payload: { parentSessionId: "p1", childSessionId: "c1" },
+    });
+    const res = lastResult(r.sent, "sc-new");
+    check("新宿主：subagentCancel 调 interruptByUser(childSessionId)", calls.length === 1 && calls[0] === "c1", JSON.stringify(calls));
+    check("新宿主：subagentCancel 回 accepted:true", res?.value?.accepted === true && res?.error === undefined, JSON.stringify(res));
+    b.dispose();
+  }
+
+  // ⑤ 旧宿主：interruptByParent(childSessionId, parentSessionId, mode)——子会话在前
+  {
+    const r = makeRelay();
+    const calls = [];
+    const b = makeBridge(
+      makeCtx({
+        subagents: {
+          async interruptByParent(childSessionId, parentSessionId, mode) {
+            calls.push([childSessionId, parentSessionId, mode]);
+            return { accepted: true };
+          },
+        },
+      }),
+      r,
+    );
+    b.attach();
+    await b.dispatch({
+      id: "sc-old",
+      type: "session.subagentCancel",
+      ts: Date.now(),
+      payload: { parentSessionId: "p1", childSessionId: "c1" },
+    });
+    const res = lastResult(r.sent, "sc-old");
+    check(
+      "旧宿主：subagentCancel 调 interruptByParent(child, parent, 'continuable')",
+      calls.length === 1 && calls[0][0] === "c1" && calls[0][1] === "p1" && calls[0][2] === "continuable",
+      JSON.stringify(calls),
+    );
+    check("旧宿主：subagentCancel 回 accepted:true", res?.value?.accepted === true, JSON.stringify(res));
+    b.dispose();
+  }
+
+  // ⑥ 两个面都没有 → service-unavailable；interruptByUser 抛错 → accepted:false + 原因
+  {
+    const r = makeRelay();
+    const b = makeBridge(makeCtx({ subagents: {} }), r);
+    b.attach();
+    await b.dispatch({
+      id: "sc-none",
+      type: "session.subagentCancel",
+      ts: Date.now(),
+      payload: { parentSessionId: "p1", childSessionId: "c1" },
+    });
+    const res = lastResult(r.sent, "sc-none");
+    check("两个中断面都没有 → service-unavailable", res?.error?.code === "service-unavailable", JSON.stringify(res));
+    b.dispose();
+
+    const r2 = makeRelay();
+    const b2 = makeBridge(
+      makeCtx({
+        subagents: {
+          interruptByUser() {
+            throw new Error("gateway/internal");
+          },
+        },
+      }),
+      r2,
+    );
+    b2.attach();
+    await b2.dispatch({
+      id: "sc-throw",
+      type: "session.subagentCancel",
+      ts: Date.now(),
+      payload: { parentSessionId: "p1", childSessionId: "c1" },
+    });
+    const res2 = lastResult(r2.sent, "sc-throw");
+    check(
+      "interruptByUser 抛错 → accepted:false + 原因",
+      res2?.value?.accepted === false && String(res2?.value?.message).includes("gateway/internal"),
+      JSON.stringify(res2),
+    );
+    b2.dispose();
+  }
+}
+
 console.log("");
 console.log(fail === 0 ? "VERIFY-STEPS RESULT: PASS (" + pass + " checks)" : "VERIFY-STEPS RESULT: FAIL (" + fail + "/" + (pass + fail) + ")");
 process.exit(fail === 0 ? 0 : 1);

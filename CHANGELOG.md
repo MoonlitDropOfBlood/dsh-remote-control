@@ -3,6 +3,36 @@
 本仓库的版本说明。发版时（推 `v*` 标签）release workflow 会抽取对应版本段落作为
 GitHub Release 的正文——**bump 版本时必须同步补一段 `## [版本]`**，否则发布失败。
 
+## [1.3.8] - 2026-12-17
+
+适配 **DSH 0.3.0-rc.3**：桌面端 2026-12-16 自动升级后，插件被版本门禁**整包拒绝**、完全不加载。
+**协议零变化**（wire 形状不动）；中继无改动，只随插件同 bump 版本。
+
+### 修复
+
+- **版本门禁**：`dsh.engines.dsh` 与两个 peer 范围从多段 `||`
+  （`^0.1.5-rc.3 || ^0.2.0-rc.1 || ^0.2.1-rc.0`）改为**单一 `>=` 下限**
+  （`>=0.1.5-rc.3` / typert-protocol `>=0.1.0-rc.7`）。多段范围每升一个 DSH minor 都要补一段，
+  漏补即整包静默禁用；`>=` 不再需要跟着 DSH 升级维护。代价：不设上限，
+  未来 DSH 的破坏性变更不再被这道门禁拦住（由 `verify-host-api` 门禁盯着宿主形状）。
+- **模型目录**：0.3.0 移除了 `sessionController.modelCatalog()`（改由 `modelController` 服务提供）
+  → `#loadModelCatalog` 改读 `ctx.modelController.catalog()`；旧宿主仍走旧方法，
+  两条路都没有 / 都失败 → 空目录（手机端隐藏模型选择区，不报错）。
+- **子代理取消**：0.3.0 移除了 `subagents.interruptByParent` → `session.subagentCancel`
+  改走 `interruptByUser(childSessionId)`；旧宿主分支保留 `interruptByParent`，并修正其参数顺序
+  （**子会话在前**——v1.0.5 起传反了，旧宿主上实际是「目标不存在 → 空操作」）。
+
+### 验证
+
+- `node scripts/verify-steps.mjs` **250 项**（+12：模型目录新旧两路 / 降级、子代理取消新旧两路 / 降级）。
+- `node scripts/verify-host-api.mjs` **43 项**（对**真 0.3.0-rc.3 源码**核对：新增
+  `modelController.catalog` / `subagents.interruptByUser` / `selectModel` 断言；
+  inbox 折叠断言兼容新写法）。
+- 其余门禁全绿：verify-crypto 45 / verify-pairing 47 / verify-qr 33 / verify-images 170 /
+  verify-session-state 57 / verify-attachments 129 / verify-relay-supervisor 165 / verify-settings 177。
+- 真宿主实跑：重载后插件行 `fiberPhase: active`；`remoteControl/getPairing`、
+  `remoteControl/getAndroidDownload` 经网关 RPC 实调 ok，中继连接正常。
+
 ## [1.3.7] - 2026-11-26
 
 设置页新增 **Android 版安装包**下载卡：二维码 + 版本钉扎的 APK 直链 + 下载/复制/Release 页

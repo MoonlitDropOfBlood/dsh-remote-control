@@ -3006,7 +3006,11 @@ export class HostBridge {
   }
 
   /** 契约 §5.1 session.subagentCancel（v1.0.5）：取消 continuable 子代理当前 turn。
-   *  interruptByParent 是 fire-and-return（accepted=信号已受理非已停止）；
+   *  新宿主（DSH 0.3.0 实测）`interruptByParent` 已移除，改走 `interruptByUser(childSessionId)`
+   *  （= `interrupt(target, {kind:'user'})` 的 Remote 面，不再需要父会话参与鉴权）；
+   *  旧宿主保留 `interruptByParent(childSessionId, parentSessionId, mode)`——它的参数顺序是
+   *  **子会话在前**（v1.0.5 起这里传反了，旧宿主上实际是「目标不存在 → 空操作」）。
+   *  两者都是 fire-and-return（accepted=信号已受理非已停止）；
    *  任何失败回 accepted:false + 原因（尽力而为，手机 UI 自行提示）。 */
   async #rSubagentCancel(m) {
     const p = m.payload ?? {};
@@ -3022,12 +3026,15 @@ export class HostBridge {
     } catch {
       svc = null;
     }
-    if (!svc || typeof svc.interruptByParent !== "function") {
+    const hasUserFace = !!svc && typeof svc.interruptByUser === "function";
+    const hasParentFace = !!svc && typeof svc.interruptByParent === "function";
+    if (!hasUserFace && !hasParentFace) {
       this.#reply(m, errorOf(m, "service-unavailable", "subagents service unavailable"));
       return;
     }
     try {
-      await svc.interruptByParent(parentSessionId, childSessionId, "continuable");
+      if (hasUserFace) await svc.interruptByUser(childSessionId);
+      else await svc.interruptByParent(childSessionId, parentSessionId, "continuable");
       this.#reply(m, resultOf(m, { accepted: true }));
     } catch (e) {
       this.#reply(m, resultOf(m, { accepted: false, message: errText(e) }));
@@ -3240,22 +3247,32 @@ export class HostBridge {
     return typeof reg.archiveSession === "function" && typeof reg.unarchiveSession === "function";
   }
 
-  /** 模型目录（宿主 sessionController.modelCatalog()）。失败/无方法 → 空目录。 */
+  /**
+   * 模型目录。旧宿主读 `sessionController.modelCatalog()`；DSH 0.3.0 起该方法已从
+   * Session 控制器移除（升级指南 v0.2.3-alpha.3/models-remote：模型目录改由
+   * settings-controller 的 `modelController` 服务提供），改读 `ctx.modelController.catalog()`。
+   * 两条路的目录形状一致（`{default, groups:[{id,name,models:[…]}], …}`），
+   * `modelCatalogToWire` 不用改。都没有 / 都失败 → 空目录（手机端隐藏模型选择区，不报错）。
+   */
   async #loadModelCatalog() {
-    let sc = null;
-    try {
-      sc = this.#sc();
-    } catch {
-      return { models: [], defaultModelId: "" };
-    }
-    if (typeof sc.modelCatalog !== "function") return { models: [], defaultModelId: "" };
     let catalog = null;
     try {
-      catalog = await sc.modelCatalog();
-    } catch (e) {
-      this.#log("warn", "model catalog failed; capabilities degrade to empty", { error: errText(e) });
-      return { models: [], defaultModelId: "" };
+      const sc = this.#sc();
+      if (typeof sc.modelCatalog === "function") catalog = await sc.modelCatalog();
+    } catch {
+      /* 旧方法不存在或抛错 → 试 modelController */
     }
+    if (catalog === null || catalog === undefined) {
+      const mc = this.#service("modelController");
+      if (mc && typeof mc.catalog === "function") {
+        try {
+          catalog = await mc.catalog();
+        } catch (e) {
+          this.#log("warn", "model catalog failed; capabilities degrade to empty", { error: errText(e) });
+        }
+      }
+    }
+    if (catalog === null || catalog === undefined) return { models: [], defaultModelId: "" };
     return modelCatalogToWire(catalog);
   }
 

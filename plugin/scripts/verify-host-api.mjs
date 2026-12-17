@@ -74,6 +74,9 @@ const goal = hostSource("dsh-goal");
 const todo = hostSource("dsh-tool-todo");
 const userQuestions = hostSource("dsh-user-questions");
 const agentLoop = hostSource("dsh-agent-loop");
+const settingsController = hostSource("dsh-api-settings-controller");
+const subagent = hostSource("dsh-subagent");
+const sessionController = hostSource("dsh-api-session-controller");
 
 check("宿主安装里有 dsh-goal", goal !== null);
 check("宿主安装里有 dsh-tool-todo", todo !== null);
@@ -138,7 +141,41 @@ if (agentLoop !== null) {
   check("inbox 投影 key = \"inbox\"", /key:\s*"inbox"/.test(agentLoop));
   check("inbox 视图含 next-turn / next-step",
     /"next-turn":/.test(agentLoop) && /"next-step":/.test(agentLoop));
-  check("inbox 由 agent/inbox/spliced 折叠", /event\.type !== "agent\/inbox\/spliced"\s*\)\s*return state/.test(agentLoop));
+  // 旧宿主是 if 早退写法，0.3.0 起改成 switch-case + foldInboxSplice（投影 key/视图没变）。
+  check(
+    "inbox 由 agent/inbox/spliced 折叠",
+    /event\.type !== "agent\/inbox\/spliced"\s*\)\s*return state/.test(agentLoop) ||
+      /case "agent\/inbox\/spliced": return foldInboxSplice\(state, event\)/.test(agentLoop),
+  );
+}
+
+// ---- 模型目录：sessionController.modelCatalog 移除 → modelController.catalog ------
+if (settingsController !== null) {
+  check("modelController 服务名 = \"modelController\"", /super\(ctx, "modelController"/.test(settingsController));
+  check("modelController.catalog() 提供模型目录", /\bcatalog\(\)\s*\{\s*return buildModelCatalog\(this\.ctx\)/.test(settingsController));
+  check(
+    "目录视图 = {default, routableProviders, groups, failures}",
+    /default:\s*\{\s*\.\.\.defaultSelection\s*\}/.test(settingsController) &&
+      /routableProviders:/.test(settingsController) &&
+      /failures:/.test(settingsController),
+  );
+}
+if (sessionController !== null) {
+  check("sessionController 仍有 selectModel(request)", /selectModel\(request\)\s*\{/.test(sessionController));
+}
+
+// ---- 子代理：interruptByParent 移除 → interruptByUser(childSessionId) -------------
+if (subagent !== null) {
+  check("subagents 服务名 = \"subagents\"", /super\(ctx, "subagents"\)/.test(subagent));
+  check("subagents.interruptByUser(childSessionId) 存在", /interruptByUser\(childSessionId\)\s*\{/.test(subagent));
+  check(
+    "interruptByUser 走 interrupt(target, {kind:'user'})",
+    /this\.interrupt\(childSessionId, \{\s*kind: "user"\s*\}\)/.test(subagent),
+  );
+  check(
+    "subagent.prompt 校验只要求 childSessionId + delivery（非严格对象，多余字段被忽略）",
+    /"subagent\.prompt":\s*z\$?1?\.object\(\{\s*childSessionId:[\s\S]{0,160}?delivery:\s*z\$?1?\.enum\(\["queue", "steer"\]\)/.test(subagent),
+  );
 }
 
 console.log(`verify-host-api: ${pass} passed, ${fail} failed (runtime=${runtime.root})`);

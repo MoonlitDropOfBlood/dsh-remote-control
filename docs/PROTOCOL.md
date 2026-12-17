@@ -872,8 +872,8 @@ AAD     = ""   ← 注意：本 KAT 用空 AAD，便于对齐；AAD 绑定逻辑
 
 - **形态**：Host-only bundle（无需 Web UI client），`package.json` + `cordis.patch.yml` + `index.js` +
   `icon.svg` + `locale/en.json`（+ zh）。参考 `D:/ai-projects/dsh/dsh-agent-approval/`、`dsh-deveco/` 的工程结构。
-- **兼容 gate**：`engines.dsh` 与 peerDependencies 的 `@deepseek-ai/dsh*` 用双段范围
-  （如 `^0.1.5-rc.3 || ^0.2.0-rc.1 || ^0.2.1-rc.0`），否则插件会被静默禁用。
+- **兼容 gate**：`engines.dsh` 与 peerDependencies 的 `@deepseek-ai/dsh*` 用单一 `>=` 下限
+  （如 `>=0.1.5-rc.3`）。多段 `||` 范围在 DSH 升级后漏补，插件会被整包静默禁用（2026-12-17 实测）。
 - **模块划分**（建议文件）：
   - `lib/protocol.mjs`：信封编解码 + HKDF/AES-256-GCM（Node `crypto`）+ KAT 自测函数。
   - `lib/relay-client.mjs`：全局 `WebSocket` 客户端，重连退避（1s→max 60s，抖动）、心跳、seq/去重、

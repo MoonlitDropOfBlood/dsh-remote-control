@@ -3,6 +3,30 @@
 本仓库的版本说明。发版时（推 `v*` 标签）release workflow 会抽取对应版本段落作为
 GitHub Release 的正文——**bump 版本时必须同步补一段 `## [版本]`**，否则发布失败。
 
+## [1.3.10] - 2026-12-24
+
+文档与排障说明，**协议零变化、运行代码零改动**（插件与中继只随版本号同 bump）。
+
+### 背景：remoteControl 服务不可用（2026-12-23 定位）
+
+- 症状：网关调 `remoteControl/getPairing` 报 `active Service "remoteControl" is unavailable`；
+  `pluginManager/listPlugins` 里该行 `fiberPhase: failed`、
+  `diagnostic: cannot get property "root" without inject`。
+- 根因：安装目录（或 link 安装的仓库目录）自带一份 **DSH 0.2.1-rc.3 的私有旧副本**
+  （`node_modules/@deepseek-ai`：cordis 4.0.5 / dsh-typert-protocol 0.2.1-rc.3），遮蔽宿主包。
+  旧协议包读**字符串** `ctx.root`，DSH 0.3.x（cordis 4.2.1）只剩 `ctx[Context.root]` 符号
+  → fiber 在构造期失败，服务从未注册。**不是版本门禁**
+  （1.3.9 的 `>=0.1.5-rc.3 <0.4` 与 0.3.0-rc.4 兼容）。
+- 修法：`remove_bundle` + `install_bundle` 重装成干净目录；仓库 `plugin/node_modules` 的
+  `@deepseek-ai` / `zod` 重新联接到当前 DSH 部署目录。配对数据在 `~/.dsh/remote-control/`，
+  不受重装影响。
+
+### 文档
+
+- `plugin/AGENTS.md`「本地依赖联接」：Windows 必须用**目录联接（junction）**——Git Bash 的
+  `ln -s` 默认是复制，会留下会过期的真实副本（这次故障的来源）；补了核验方法
+  （`fs.realpathSync`）与「DSH 升级后重新联接」的提醒。
+
 ## [1.3.9] - 2026-12-17
 
 给 v1.3.8 的版本范围补上**上限 `<0.4`**：`>=0.1.5-rc.3 <0.4`

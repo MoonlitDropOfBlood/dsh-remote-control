@@ -77,16 +77,19 @@ node scripts/sync-client-icon.mjs                                      # 改了 
 
 > **本地依赖联接（gitignored，新克隆后要重建）**：插件是 link 安装，Node 按**真实路径**
 > 解析依赖，所以要在 `plugin/node_modules/` 里联接 DSH 部署目录里的包，否则
-> `@deepseek-ai/cordis` / `@deepseek-ai/dsh-typert-protocol` / `zod` 解析不到：
+> `@deepseek-ai/cordis` / `@deepseek-ai/dsh-typert-protocol` / `zod` 解析不到。
+> 联接必须指向**同一份** cordis/typert-protocol 实例（Service.init 符号、instanceof 判定
+> 都依赖同一模块实例），**DSH 升级后要重新联接**。
 >
 > ```bash
 > cd plugin/node_modules
-> ln -sfn "<DSH>/node_modules/@deepseek-ai" @deepseek-ai
+> ln -sfn "<DSH>/node_modules/@deepseek-ai" @deepseek-ai    # Linux / macOS
 > ln -sfn "<DSH>/node_modules/zod" zod
+> # Windows 用 junction（Git Bash 的 ln -s 是**复制**，副本会过期并遮蔽宿主包）：
+> node -e "require('fs').symlinkSync('<DSH>/node_modules/@deepseek-ai','@deepseek-ai','junction')"   # zod 同理
 > ```
 >
-> 联接必须指向**同一份** cordis/typert-protocol 实例（Service.init 符号、instanceof 判定
-> 都依赖同一模块实例）。
+> 核验 `fs.realpathSync('@deepseek-ai')` 指向 DSH 部署目录；是真实目录 = 过期副本，删掉重连。
 
 ## 关键约定
 

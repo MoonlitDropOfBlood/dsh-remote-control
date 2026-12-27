@@ -3,6 +3,20 @@
 本仓库的版本说明。发版时（推 `v*` 标签）release workflow 会抽取对应版本段落作为
 GitHub Release 的正文——**bump 版本时必须同步补一段 `## [版本]`**，否则发布失败。
 
+## [1.3.11] - 2026-12-27
+
+插件支持 DSH 0.4，**协议零变化**；中继只随版本号同 bump、无代码改动。
+
+### 插件：DSH 0.4 适配
+
+- **版本门改单一区间 `>=0.1.5-rc.3 <0.5`**（typert peer `>=0.1.0-rc.7 <0.5`）：
+  `dsh.engines.dsh` 与 `@deepseek-ai/dsh` peer 同步放宽。`<0.4` 会被门禁当作 `<0.4.0-0`，
+  连 0.4.0-alpha/rc 一起拒；改成 `<0.5` 后 0.4.0（含 alpha/rc）与 0.1.5-rc.3 ～ 0.3.x 都能通过。
+- **client 取 remote 服务改冒号优先、点号回退**：DSH 0.4 把命名空间服务注册为
+  `remote:<ns>`（键名 `remote:remoteControl`），0.3 仍是点号 `remote.<ns>`（`remote.remoteControl`）。
+  先 `ctx.get("remote:remoteControl")`，取不到再回退 `ctx.get("remote.remoteControl")`，两代宿主都能挂上设置页。
+- 中继（relay）：**无代码改动**，只随版本号同 bump 到 1.3.11。
+
 ## [1.3.10] - 2026-12-24
 
 文档与排障说明，**协议零变化、运行代码零改动**（插件与中继只随版本号同 bump）。

@@ -338,7 +338,8 @@ a.rc-btn{display:inline-flex;align-items:center;justify-content:center;text-deco
       let remote = null;
       try {
         await ctx.remote.$mount(CLIENT_REMOTE);
-        remote = ctx.get("remote.remoteControl") || null;
+        // DSH 0.4 registers namespace services as `remote:<ns>`, 0.3 as `remote.<ns>`.
+        remote = ctx.get("remote:remoteControl") || ctx.get("remote.remoteControl") || null;
       } catch (e) {
         // eslint-disable-next-line no-console
         (typeof console !== "undefined" && console.warn ? console.warn : () => {})(

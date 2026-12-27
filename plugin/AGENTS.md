@@ -97,7 +97,7 @@ node scripts/sync-client-icon.mjs                                      # 改了 
   仅「手机在线且开关开」才拦截；**超时/出错/断线必须 `return next()` 放行桌面答案器**，
   绝不 fail-closed。这是安全底线，任何改动不得破坏。
 - **KAT 失败禁连**：assertKat 失败只打日志、不启动 relay——绝不带病上线。
-- peerDependencies/engines 用**单一区间**（`>=0.1.5-rc.3 <0.4`），别用多段 `||`
+- peerDependencies/engines 用**单一区间**（`>=0.1.5-rc.3 <0.5`；typert peer `>=0.1.0-rc.7 <0.5`），别用多段 `||`；`<0.4` 会连 0.4.0-alpha/rc 一起拒
   （DSH 升级漏补 → 被兼容性 gate 整包静默禁用，2026-12-17 实测）。
 - 二维码/URI 含 secret 明文：**绝不写日志**（日志只允许 lib/pairing.mjs 的 redactUri 形式）；
   Remote 返回体里也**没有 secret 明文**——只有二维码图像。

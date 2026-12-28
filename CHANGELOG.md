@@ -3,6 +3,62 @@
 本仓库的版本说明。发版时（推 `v*` 标签）release workflow 会抽取对应版本段落作为
 GitHub Release 的正文——**bump 版本时必须同步补一段 `## [版本]`**，否则发布失败。
 
+## [1.4.0] - 2026-12-28
+
+新增**网页遥控（Web 隧道）**：手机把 DSH Web 壳原样渲染出来——DSH 的新功能只要进了 Web 壳就自动上手机，
+插件与 App 不再逐功能同步。原生遥控 UI 完整保留，作为兜底。线协议契约升到 v1.4.0
+（§4 传输层 `volatile` 帧与中继能力声明、§5.15 Web 隧道）；既有遥控链路、加密格式与 KAT 不变。
+
+### 新增：网页遥控（契约 §4 / §5.15）
+
+- **手机端入口「网页遥控」**（HarmonyOS 与 Android 都有）：WebView 加载手机本机的回环代理，代理把每个请求
+  经隧道原样送到 PC 上 DSH 的 Web 监听器（HTTP 流式、响应头逐字回传、WebSocket 原始字节直穿）。
+- **传输**：隧道帧全部带 `volatile`（对端不在线时中继直接丢弃、不进离线缓存），中继在 `welcome.caps`
+  里声明 `"volatile"`。中继不支持时手机收到 `web-unavailable`，自动回落原生 UI（既有遥控功能不受影响）。
+- **鉴权**：插件用自签 bearer + owner Peer 打开一次 `web.session`（走宿主鉴权注册表 provider，
+  DSH 0.4 的 `connection:authentication` 与 ≤0.3 的 `connection.authentication` 都认）；bearer 只在内存、绝不进日志。
+- **不抢桌面**：Web 会话期间插件不拦截审批/提问瀑布——页面就是 DSH 自己的卡。
+- **中继**（`@duke-dsh-plugins/dsh-remote-control-relay`）：新增 `volatile` 帧与 `welcome.caps` 能力声明，
+  其余行为不变。**自建中继需升级到 1.4.0** 才能用网页遥控。
+
+### 体验修复（2026-12-28 真机 / 模拟器实测）
+
+- **不可变静态资源缓存**（内存 + 落盘 `<filesDir>/web-asset-cache/`）：回环代理对 `immutable` / 长 `max-age`
+  的 200 响应做有界缓存（键 = 配对 channel + 剥前缀后的目标 + `Accept-Encoding`），命中时不开隧道流。
+  契约不变（端口与前缀仍每次随机、仍仅前台可用）。实测：HarmonyOS 真机冷启动 25.3s / 5.79MB →
+  **重启进程后首次 1.64s / 164KB**；Android 模拟器 3.36MB → **157KB**。
+- **网络状态以隧道为准**：ArkWeb 里 `navigator.onLine` 恒为 `false`，DSH 壳会停在「连接异常，刷新重试」。
+  现在页面加载后用固定常量脚本读网络状态，隧道就绪时派发 `online` 事件纠正（鸿蒙真机验证；
+  Android WebView 本来就报在线，这条是兜底）。
+- **外观**：网页深浅色跟随系统；根容器与 WebView 底色对齐壳 body（浅 `#FFFFFF` / 深 `#151517`），
+  状态栏不再有色带；去掉原生顶栏（壳自带头部，避免双标题栏），返回走系统返回键。
+
+### 契约补订（docs/PROTOCOL.md §5.15）
+
+- http 流**不发** `tunnel.eof`（只有 ws 升级流保留半关闭）；浏览器关闭/中止 http 一律 `tunnel.abort`。
+- 无进展兜底 `client-idle` 双向（`httpIdleMs` 取自会话 `limits`，ws 不设）。
+- 门禁状态码统一：`CONNECT` / Host 不符 / 无前缀 / `//` 开头 → 404；畸形头 / 非 chunked 的
+  `Transfer-Encoding` / 超长头 → 400。
+- `401` / `unknown-stream` 恢复：拆全部活流 → 重开一次 `web.session` → 重放触发请求
+  （请求体未收完时先捕获原始字节 ≤256KiB）。
+- `1xx` interim 原样透传。
+
+### 门禁
+
+- 中继 `npm test`（36 例）+ smoke；插件语法检查 + KAT + 全部 `verify-*`（含 `verify-web-tunnel`、
+  `verify-host-api`、vendor 中继同步）。
+- e2e：`web-tunnel-test.mjs`（90）、`proxy-test.mjs`（129）、回环 `auto-test.mjs`、真实宿主冒烟
+  `live-tunnel-smoke.mjs`（20）。
+- HarmonyOS：`web-tunnel-contract-test.mjs`（689 checks）+ `web-tunnel-mutation-test.mjs`（11 变异全杀）+
+  `devecocli build` + linter 0 ERROR + V2 禁用词 0 命中。
+- Android：`:core:test` 227 例 0 失败 0 跳过 + `:app:assembleDebug` + Kotlin 注释扫描 0。
+
+### 已知边界
+
+- 中继不支持 `volatile`（< 1.4.0）时网页遥控不可用，回落原生 UI。
+- 鸿蒙真机上未测「在网页里发 prompt」；`401` 重放与 `unknown-stream` 恢复只由 e2e / 单测覆盖，未在设备上触发。
+- Android 只在模拟器（API 36）验证；真机与 API 29–32 的深浅色分支未测。
+
 ## [1.3.11] - 2026-12-27
 
 插件支持 DSH 0.4，**协议零变化**；中继只随版本号同 bump、无代码改动。

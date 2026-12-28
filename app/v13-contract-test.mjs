@@ -155,7 +155,14 @@ assert.match(protocol, /goal\?: DshrcGoalCaps;/);
 assert.match(protocol, /pendingInteractions\?: DshrcPendingInteractionsCaps;/);
 // v1.3.0（契约 §5.1 hello.features）：客户端必须声明 session-state-v1。
 assert.match(protocol, /export const FEATURE_SESSION_STATE_V1: string = 'session-state-v1';/);
-assert.match(protocol, /export const CLIENT_FEATURES: string\[\] = \[FEATURE_SESSION_STATE_V1\];/);
+assert.match(protocol, /export const FEATURE_WEB_TUNNEL_V1: string = 'web-tunnel-v1';/);
+// v1.4.0（契约 §5.15.1）：CLIENT_FEATURES 必须包含 session-state-v1 与 web-tunnel-v1，且不得混入其它 feature。
+const clientFeaturesMatch = /export const CLIENT_FEATURES: string\[\] = \[([^\]]*)\];/.exec(protocol);
+assert.ok(clientFeaturesMatch, 'protocol 必须定义 CLIENT_FEATURES 数组字面量');
+const clientFeatureNames = clientFeaturesMatch[1].split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+assert.ok(clientFeatureNames.includes('FEATURE_SESSION_STATE_V1'), 'CLIENT_FEATURES 必须包含 session-state-v1');
+assert.ok(clientFeatureNames.includes('FEATURE_WEB_TUNNEL_V1'), 'CLIENT_FEATURES 必须包含 web-tunnel-v1');
+assert.equal(clientFeatureNames.length, 2, 'CLIENT_FEATURES 只允许 session-state-v1 / web-tunnel-v1 两个 feature');
 assert.match(protocol, /features\?: string\[\];/);
 assert.match(link, /features: CLIENT_FEATURES\.slice\(\),/,
   '业务 hello 必须声明 features（session-state-v1）');

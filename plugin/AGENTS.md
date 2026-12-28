@@ -44,7 +44,7 @@ node scripts/verify-relay-supervisor.mjs                               # v1.1.1 
 node scripts/verify-crypto.mjs                                          # v1.1.3 加密层/抗重放：KAT+AAD 两模式+sid 绑定+证明 v2+纪元单调性+接线层（无依赖，45 项）
 node scripts/verify-attachments.mjs                                    # v1.2.0 附件：分块状态机/canonical base64/limits/TTL/消费墓碑 + HostBridge 真接线 + 历史 files[]（无依赖，129 项）
 node scripts/verify-session-state.mjs                                  # v1.3.0 排队权威对账/pending.interactions/continued 补答/Todo/Goal/CAS（无依赖，31 项）
-node scripts/verify-host-api.mjs                                      # v1.3.0 插件对**真宿主** API 的假设（读本机 DSH 运行时源码核对；无宿主则 SKIP，35 项）
+node scripts/verify-host-api.mjs                                      # v1.3.0 插件对**真宿主** API 的假设（读本机 DSH 运行时源码核对；无宿主则 SKIP，72 项）
 node scripts/sync-client-icon.mjs                                      # 改了 icon.svg 后同步 client.js 的图标 data-uri
 ```
 
@@ -755,3 +755,97 @@ capabilities 有无降级、历史 files[]）；源码级断言（不直接塞 a
   静默隐藏整卡；卡片 = 二维码 / 版本 / 下载地址 / 下载·复制·所有版本。
 - 门禁：`verify-settings` **177 项**，含 jsqr 独立解码回下载地址、未配置中继也能取、
   配对隐藏不影响下载、未知版本回退 Release 页。
+
+## v1.4.0：Web 隧道（契约 §5.15）
+
+- **模块职责**：`lib/web-tunnel.mjs` 是宿主侧唯一实现。
+  - `WebTunnel.attach()`：`ctx.inject(["webServer","connection"], …)` 等宿主就绪，向鉴权注册表注册
+    provider（**DSH 0.4 `connection:authentication` / ≤0.3 `connection.authentication`，两代都试**，
+    再退到 `connection.authentication` 属性）；宿主服务卸载/替换时清理并 `reset`。
+  - `WebTunnel.handle(plain)`：消费 `web.session` / `web.close` / `tunnel.*`（返回 true 时
+    `index.js` 不再交给 HostBridge）。
+  - `WebTunnel.reset(reason)`：立即销毁全部流（不发消息）、关闭会话、dispose Peer、**轮换
+    bearer**；`status()` 给 `{available, reason, active, streams}`。
+  - `WebTunnel.detach(reason="stop")`：`#cleanupHost()`（**显式撤回** provider）+ `reset`。
+    插件卸载走它——只 `reset` 会把一个指向已卸载插件的 provider 留在宿主注册表里。
+  - `parseAndRewriteHead(headText, {authority, origin, auth, kind})` 纯函数：逐字段解析重建
+    请求头，不做文本替换。
+  - 每流一条到 `ctx.webServer.host:port` 的 TCP（`protocol === "https:"` 用 `node:tls`），
+    `setNoDelay(true)`；目标只取监听器 host/port，绝不取请求里的地址。
+- **配置项**：`defaultConfig().webTunnel: true`（false → `web.session` 回
+  `web-unavailable/disabled`）。
+- **鉴权**：`x-dsh-pocket-auth` 与进程内 32 字节 base64url bearer 比较（等长后
+  `crypto.timingSafeEqual`）；支持 `Headers` 与 Node 记录头两种形态，缺失/空/多值/长度不等
+  一律拒绝。通过后**懒创建** `connection.createPeer({principal:{kind:"owner"},
+  interactions:"answer"})`，`reset` 时 `dispose()`。bearer 只在内存：**不落盘、不打日志**；
+  日志仅允许流 id / kind / 字节数 / reason，绝不打印请求头原文或响应体。
+- **可用性判定顺序**：`no-webserver`（`getOrigin()` 抛错也算）→ `no-connection` →
+  `disabled` → **`no-auth-provider`**（provider 没真的注册成功：发 bearer 也只会 401）→
+  `not-ready` → `relay-no-volatile`（`welcome.caps` 不含 `volatile`）。
+  `web.session` 先 `reset('web.session')` 再回包；回包与全部隧道帧**仅当 `relayCaps` 含
+  `volatile` 时才标 volatile**（`#volatileFlag()`），否则按普通帧发（契约 §4：老中继两种都缓存）。
+  `web.close` 无回包，直接 reset。
+- **流控**：每流每方向 `windowBytes`，发送方已发未归还不得超窗；接收方写 socket 回调/交付后
+  累计 ≥ 窗口一半才回 `tunnel.credit`，发现越窗 → `window-exceeded`；全局在途 ≤
+  `maxInFlightBytes`，每流待发缓冲 + 逐轮转调度，窗口/全局不足时 `pause()` 源 socket；
+  `seq` 每流每方向从 1 连续，缺口/重复/非整数 → `seq-gap`；非法 payload → `bad-payload`。
+- **关键约定与坑**：
+  - 请求行必须是 `METHOD SP target SP HTTP/1.1`（恰好三段单空格）；方法白名单；target 只允许
+    origin-form（单 `/` 开头、禁 `//`）或 `OPTIONS *`；绝对 URI / CONNECT / HTTP/1.0 → `bad-head`。
+  - 删除 Cookie/Cookie2/Authorization/Proxy-*/Keep-Alive/TE/Trailer/Forwarded/X-Forwarded-*/
+    客户端带来的 X-DSH-Pocket-Auth；Host→监听器 authority、Origin（若存在）→监听器 origin；
+    http 流强制 `Connection: close` 并删 Upgrade，ws 流保留 `Connection: Upgrade` 与 Upgrade；
+    鉴权头由插件在所有请求（含 ws 升级）重建时注入（浏览器 WebView 不能自己加自定义头）。
+  - 头名 HTTP token、头值无 CR/LF/NUL 且 ≤8192 字节、头数 ≤128、整段 ≤ `maxHeadBytes`
+    （超长 `head-too-large`），必须以 `\r\n\r\n` 结束。
+  - **`kind:"ws"` 的 head 必须真的是升级请求**（某个 `Connection` 头的令牌含 `upgrade`，且有
+    `Upgrade: websocket`；`,` 拆分 / trim / 小写）否则 `bad-head`——否则一条不会结束的普通 HTTP
+    响应能把流和会话永久钉住（ws 流没有空闲超时）。
+  - `#seenIds` / `#unknownReplied` 有内部上界（默认 65536，构造参数 `maxSeenIds` 可调，**绝不
+    折进 `#limits`**——`web.session` 回包的 limits 只能有契约那 8 个字段）；超限按插入顺序淘汰
+    最老条目，`#seenIds` 绝不淘汰仍在 `#streams` 里的 id（否则重复 open 活流会漏判并泄漏旧流）。
+  - **宿主 scope 清理顺序**：`#mountHost` 登记的 `cleanup()` 只在「本实例仍持有那个 authRegistry」
+    （`stillOwns`）时才撤回 provider / 清字段 / `reset('host-unload')`；迟到的旧 cleanup（先新
+    inject 再旧 cleanup）什么都不许动，尤其不能 reset 新 mount 之后刚开的会话。
+  - **已知边界**：`tunnel.credit` / `tunnel.eof` 没有 `seq`，中继背压丢 volatile 帧时接收端无法用
+    seq-gap 发现，发送方可能停在满窗；`http` 流有 `httpIdleMs` 兜底，`ws` 流没有（契约 §5.15.4
+    把停滞检测划给 Phase 2 客户端）。
+  - `reset` 轮换 bearer；`onSessionChange(active)` 同步 HostBridge `setWebMode`：
+    Web 会话期间两个瀑布处理器开头 `if (this.#webMode) return next();`——不拦截、不登记待答、
+    不发事件；fail-open 语义不变。链路状态非 ready（`link-*`）、`peer-left`、`stop`、插件卸载、
+    宿主服务卸载都会 reset。
+  - `relay-client`：`send(message, urgent=false, volatile=false)` 第三参给帧加 `volatile:true`；
+    `welcome.caps` 解析为公开 `relayCaps`（只收非空字符串），`reload`/`close`/新连接开始清空。
+    无 `volatile` 能力不开放 Web 隧道。
+  - 未知/已结束 id：本代次每个 id 只回一次 `tunnel.abort{unknown-stream}`，之后忽略；
+    客户端 `tunnel.abort` 销毁流且不回包；上游 `end` 先发完待发数据再发 `tunnel.eof` 并回收。
+  - **`http` 流客户端 `tunnel.eof` 忽略**（契约 §5.15.2 补订，2026-12-25 设备验证）：
+    `#flushInbound` 只对 `stream.kind === "ws"` 做 `socket.end()` 半关闭；http 请求体由
+    `Content-Length` / `Transfer-Encoding` 定界，不半关闭上游。原因：Node HTTP 上游
+    （`allowHalfOpen=false`）在响应未发出时收到 FIN 会直接结束连接 → 0 字节响应 → 客户端代理
+    回 502（鸿蒙主文档实测）。客户端中止 http 流只能用 `tunnel.abort`。
+  - 会话空闲：无活流且 10 分钟无隧道消息自动 reset 关闭（轮换 bearer，客户端 401 后重新
+    `web.session`）。
+- **门禁**：`node scripts/verify-web-tunnel.mjs`（无外部依赖，**272 项**，含真 socket 假 DSH
+  HTTP/WS 服务、provider 鉴权 401/503、index/POST/3MiB 大响应/WS 双向/越窗/seq 缺口/超时/连接失败/
+  http 客户端 eof 忽略且延迟响应完整送达/ws 客户端 eof 仍半关闭上游/
+  reset 旧 bearer 401/六种 web-unavailable（含 no-auth-provider）/web.close/volatile 按 caps 门控/
+  ws 升级头校验/id 上界/detach/迟到 cleanup/已 abort Peer 重建/HostBridge Web 模式/
+  日志无敏感词/接线源码断言）。脚本默认带**变异自检**（`DSH_WEB_TUNNEL_SKIP_MUTATIONS=1` 跳过）：
+  实测 **24/24 killed，0 survived，0 invalid**（v1.4.0 首批 13 条：bearer 去等长校验、bearer 用
+  `===`、不删 Cookie、允许绝对 URI、允许 `//`、不改写 Origin、seq 缺口不 abort、越窗不 abort、
+  reset 不轮换 bearer、未知流重复回 abort、Web 模式仍拦截 approval 瀑布、volatile 恒 true、
+  volatile 恒 false；审查修复新增 10 条：no-auth-provider 忽略、register 抛错仍算成功、ws 升级
+  校验删除/大小写敏感、seen 上界取消、活流可被淘汰、迟到 cleanup 无条件 reset、早退不摘旧注册、
+  detach 不撤回、abort Peer 不重建；本次新增 1 条：http 客户端 eof 仍半关闭上游 → 延迟响应
+  0 字节，门禁红）。
+  `verify-host-api.mjs` 追加 28 项（共 **72 项**）：读本机真实 DSH 源码核对 webServer
+  (`super(ctx,"webServer")`/port/host/protocol/getOrigin)、鉴权注册表服务名
+  （0.4 `connection:authentication` / ≤0.3 `connection.authentication`，两代都认；并断言插件两代都试）
+  (register/createPeer/Peer principal+interactions+dispose/AuthenticationProvider/ConnectionTrustRequest.headers)、
+  typert-protocol owner 形状 `{kind:'owner'}` 与 `interactions:'answer'`、remote-access owner 直接放行；
+  找不到宿主保持 SKIP。
+  `verify-relay-supervisor.mjs` 的「卸载清理走 dispose（不是 stop）」断言已从「effect 开头 400 字符
+  窗口」改成**整块卸载 effect** 判定（块里加了 Web 隧道 detach 与注释后窗口正则会误红）；判据更严：
+  块里必须有 `supervisor.dispose()` 且**没有** `supervisor.stop()`（实测 dispose→stop、整块删除、
+  stop+注释 三个变异都被杀死）。**别再往卸载 effect 里堆长注释**——要加清理就顺手复核这条断言。

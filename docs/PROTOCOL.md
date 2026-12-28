@@ -75,6 +75,14 @@
 > 仅对声明 `session-state-v1` 的客户端启用；在线旧客户端仍走旧语义（独占窗口超时清卡）。
 > 另：App 冷启动落在首页（无活动会话）时，online 对账须补拉**全局**待答快照（首页横幅可见）；
 > 客户端收到 resolved 删卡后，**发出于该次解决之前的在途旧快照不得把卡复活**（§5.12 不变量 8）。
+> **v1.4.0 于 2026-12-24 增补：Web 隧道（§5.15）+ 传输层 `volatile` 帧与中继能力声明（§4）**——
+> 手机把 DSH Web 壳原样渲染（WebView → 手机本地回环代理 → 现有中继/E2E → 插件 → 本机 DSH Web 监听器），
+> **DSH 新功能只要进了 Web 壳即上手机**，插件与两个 App 不再逐功能同步。隧道帧全部标 `volatile`
+> （中继离线**不缓存**）；插件侧用**自签 bearer + owner Peer** 鉴权（鉴权注册表 provider：
+> DSH 0.4 `connection:authentication` / ≤0.3 `connection.authentication`），
+> 不碰宿主启动 token / cookie；中继未声明 `caps:["volatile"]` 时 `web.session` 回
+> `web-unavailable:relay-no-volatile`，手机回落原生 UI。本节只定义 Host 侧与线协议；
+> 手机端 UI（WebView 容器、回环代理）属 Phase 2。
 > 各实现（DSH 插件 / 中继服务器 / HarmonyOS App / Android App）
 > 都必须以本文档为准；任何协议改动必须先改本文档并通知 Lead。
 
@@ -195,10 +203,10 @@ dshrc://pair?r=<encodeURIComponent(relayUrl)>&c=<channel>&s=<secret>[&t=<encodeU
 | 方向 | 消息 | 字段 | 说明 |
 |---|---|---|---|
 | peer→relay | `hello` | `t, role("host"\|"client"), ch, sig`, v1.1.3 增 `e, ts, pv, sid` | 连接后 10s 内必须发送，否则中继断开 |
-| relay→peer | `welcome` | `t, peers:{host:bool,client:bool}`, v1.1.3 增 `peer:{role,e,ts,pv,sid,sig}` | hello 校验通过后回；`peer` = 对端在线时**原样复制**的对端 hello 证明 |
+| relay→peer | `welcome` | `t, peers:{host:bool,client:bool}`, v1.1.3 增 `peer:{role,e,ts,pv,sid,sig}`, v1.4.0 增可选 `caps:string[]` | hello 校验通过后回；`peer` = 对端在线时**原样复制**的对端 hello 证明；`caps` = 中继能力声明（当前只有 `"volatile"`） |
 | relay→peer | `peer-joined` / `peer-left` | `t, role`, v1.1.3 增 `peer:{role,e,ts,pv,sid,sig}` | 对端上线/下线；`peer-joined` 带新上线方的证明 |
-| peer→relay | `frame` | `t, sid, seq(number), data(base64 ciphertext)`, 可选 `urgent`(bool) | 转发给对端；`sid` 见下方 v1.0.2 |
-| relay→peer | `frame` | `t, from("host"\|"client"), sid, seq, data` | 原样转发 |
+| peer→relay | `frame` | `t, sid, seq(number), data(base64 ciphertext)`, 可选 `urgent`(bool)、v1.4.0 可选 `volatile`(bool) | 转发给对端；`sid` 见下方 v1.0.2；`volatile` 见下方 v1.4.0 |
+| relay→peer | `frame` | `t, from("host"\|"client"), sid, seq, data` | 原样转发（可保留 `urgent` / `volatile` 原值，接收端忽略） |
 | 双向 | `ping` / `pong` | `t` | 应用层心跳，30s 无帧即发；90s 无任何消息判死 |
 | relay→peer | `error` | `t, code, message` | `bad-hello` / `rate-limited` / `channel-full` / `replaced`（同 role 新连接顶替旧连接时发给旧端） |
 
@@ -206,6 +214,19 @@ dshrc://pair?r=<encodeURIComponent(relayUrl)>&c=<channel>&s=<secret>[&t=<encodeU
 - `ch` 必须匹配 `^[A-Z2-7]{16,64}$`；同一 channel 同一 role 只允许一个活跃连接（新连接顶掉旧连接）。
 - **离线缓存**：对端不在线时，中继缓存发往该端的 `frame`，上限 256 条 / 24h（FIFO 丢旧），重连后按 seq 顺序补发。
   `urgent` 标记的帧（审批/提问）优先补发。
+- **v1.4.0 `volatile` 帧**：`volatile:true` 的帧在对端不在线时**直接丢弃、不进离线缓存**（在线时照常转发）。
+  用途：脱离上下文即无意义、且体积大的流式数据（Web 隧道帧，§5.15）。发送端必须能承受丢帧——
+  按流内 `seq` 连续性发现缺口并重置该流（§5.15.4）。普通业务帧**不得**标 `volatile`
+  （审批/提问等必须补发的仍用 `urgent`）。
+- **v1.4.0 中继能力声明**：`welcome.caps` 列出本中继支持的扩展（字符串数组），当前只有 `"volatile"`。
+  需要 `volatile` 的端（插件的 Web 隧道）必须先在 `welcome.caps` 里看到它，否则**不得**发送 `volatile` 帧、
+  也不得开放 Web 隧道——老中继会把隧道帧当普通帧缓存 256 条/24h，既占内存又会在重连后重放。
+  「不得发送 volatile 帧」= 端侧一律按**普通帧**发送（不标 `volatile`），包括失败回包与无会话时的
+  `tunnel.abort`（老中继两种都缓存，没有别的选择）；此时 Web 隧道不开放。
+  旧端忽略 `caps`；旧中继不带 `caps`。
+- **v1.4.0 中继背压保护（实现约束，非线协议）**：某连接 `ws.bufferedAmount` 超过
+  `RELAY_MAX_BUFFERED_BYTES`（默认 16MiB）时，中继**丢弃**发往该连接的 `volatile` 帧（记 warn）；
+  超过其 4 倍时以 `error:backpressure` + close 4003 断开该连接。端侧流控（§5.15.4）应保证正常情况不触发。
 - seq 为发送端单调递增序号（**每条连接从 1 开始**），用于去重与排序。
 - **v1.1.7 发送保序**：同一连接的发送端必须只有一条顺序发送链，严格按 seq 递增顺序完成
   **加密并调用 WebSocket send**；后一 seq 的异步加密即使先完成，也不得越过前一 seq 先发送。
@@ -806,6 +827,237 @@ GoalWire = {
   （`session.goalAction` 的 `maxGoalRounds` 只在 `edit` 时可选提交，客户端一般不提交）；
   轮次推进通过 `session.goalChanged{operation:"round"}` 推送（v1.3.1）。
 
+### 5.15 Web 隧道（v1.4.0）
+
+把手机浏览器（WebView）变成 DSH Web 壳的「安全浏览器」：手机用 HTTP 请求 DSH 自己的页面与 `/api`，
+插件把这些请求原样送到本机 DSH Web 监听器。**页面是 DSH 的页面**——DSH 新功能只要进了 Web 壳，
+手机立刻就有；插件与 App 不再逐功能同步。
+
+```
+手机 WebView ─http─▶ 手机回环代理 ─tunnel.*（E2E，volatile）─▶ 中继 ─▶ 插件 ─TCP─▶ DSH Web 监听器
+```
+
+#### 5.15.1 会话与协商
+
+- 客户端**应当**在 `hello.features` 里声明 `"web-tunnel-v1"`（与 `session-state-v1` 并列；仅信息性，
+  插件不据此改变行为，旧插件忽略未知 feature）。
+- `web.session`（client→host 请求）打开/刷新一次 Web 会话。**请求与回包都标 `volatile:true`**
+  （离线即丢）：回包里带 bearer，**绝不能**让中继缓存后在手机重连时补发旧 bearer。
+  仅当中继 `welcome.caps` 含 `volatile` 时才标；旧中继不带 `caps` → 端侧按普通帧发送，
+  且此时**不开放** Web 隧道（见 §4）。
+  - payload `{}`；调用即**重置宿主侧全部隧道流**（客户端只在没有活流时调用）。
+  - 成功 value：
+    ```json
+    { "origin": "http://127.0.0.1:3080",
+      "auth": "<bearer>",
+      "dshVersion": "0.3.0-rc.4",
+      "limits": { "chunkBytes": 262144, "windowBytes": 1048576, "maxInFlightBytes": 4194304,
+                  "maxStreams": 12, "maxHeadBytes": 65536, "connectTimeoutMs": 10000,
+                  "headTimeoutMs": 10000, "httpIdleMs": 120000 } }
+    ```
+  - `origin` = DSH 监听器 origin（`ctx.webServer.getOrigin()`）；`auth` = 插件**进程内随机** bearer
+    （32 字节 base64url，只在本次进程内有效，每次会话重置 / 插件重启都会换）。
+  - 失败 `error.code = "web-unavailable"`，`error.message` ∈ `no-webserver`（宿主没有 Web 监听器）/
+    `no-connection`（宿主没有 connection 服务）/ `relay-no-volatile`（中继 `welcome.caps` 不含 `volatile`）/
+    `no-auth-provider`（宿主鉴权注册表 `connection:authentication`（0.4）/ `connection.authentication`（≤0.3）
+    不可用或 provider 注册失败——此时发 bearer
+    也只会 401，故直接判不可用）/
+    `disabled`（插件 config `webTunnel:false`）/ `not-ready`（链路未就绪）。
+    客户端收到后隐藏 Web 模式入口并回落原生 UI（§5.15.6）。
+- `web.close`（client→host，volatile，无回包）：关闭 Web 会话（宿主立即销毁全部流）。
+- **Web 会话打开期间，插件不得拦截 `approval/request` 与 `user-questions/request` 瀑布**（一律 `next()`）：
+  页面就是 DSH 自己的审批/提问卡，桌面与手机谁先答谁生效（§5.5 的手机独占窗口不适用）。
+  Push（§6）照常。会话关闭 / 链路断开后恢复原拦截语义。
+
+#### 5.15.2 流消息（全部 `volatile:true`，无 `result` 信封）
+
+`id` = 流 id（客户端生成，`[A-Za-z0-9_-]{1,64}`，单次链路代次内唯一）。两个方向共用同一套 type：
+
+| type | 方向 | payload | 语义 |
+|---|---|---|---|
+| `tunnel.open` | c→h | `{id, kind:"http"\|"ws"}` | 开一条流；宿主向监听器发起一次 TCP 连接 |
+| `tunnel.head` | c→h | `{id, head}` | 完整 HTTP 请求头：请求行 + 全部头，每行 CRLF，**含末尾空行**（以 `\r\n\r\n` 结束）；头值按 UTF-8 写入。宿主收到即写入上游（连接未就绪则排队） |
+| `tunnel.data` | 双向 | `{id, seq, data}` | 一块原始字节：`data` = **canonical 标准 base64**，明文 ≤ `chunkBytes`；`seq` 每流每方向从 1 连续 |
+| `tunnel.credit` | 双向 | `{id, bytes}` | 归还接收窗口（正整数） |
+| `tunnel.eof` | 双向 | `{id}` | 本方向不再发 `tunnel.data`（半关闭） |
+| `tunnel.abort` | 双向 | `{id, reason}` | 立即销毁该流（不期望回包） |
+
+- `http` 流 = **一次**请求/响应交换；`ws` 流 = 一条升级后的长连接（原始字节双向直穿）。
+- 宿主对 `http` 流把请求头改写成 `Connection: close`，上游响应发完即关闭 → 宿主发 `tunnel.eof` 并回收；
+  客户端读到 `tunnel.eof`（或 `tunnel.abort`）为止。`ws` 流任一侧 `eof` / 断开即结束。
+- **`http` 流的 `tunnel.eof` 只有宿主→客户端方向**（补订，设备验证驱动）：请求体是否收完由
+  `Content-Length` / `Transfer-Encoding` 定界，宿主不需要 FIN。客户端**不得**对 `http` 流发
+  `tunnel.eof`；宿主收到 `http` 流的客户端 `tunnel.eof` 时**忽略**（不半关闭上游 socket）。
+  原因：Node HTTP 上游（`allowHalfOpen=false`）在响应尚未发出时收到客户端 FIN 会直接结束连接 →
+  请求没有响应 → 客户端代理回 `502`（HarmonyOS 端 2026-12-25 实测：请求体一收完就半关闭 → 主文档 502）。
+  客户端要中止 `http` 流一律用 `tunnel.abort`（浏览器连接已关时用 `client-abort`）。
+  `ws` 流保留半关闭语义。
+- 未知 / 已结束 `id` 的任何消息：宿主回一次 `tunnel.abort{id, reason:"unknown-stream"}`，后续同 id 忽略。
+
+#### 5.15.3 请求头改写与鉴权（宿主侧，强制）
+
+宿主**逐字段解析并重建**请求头（不做文本替换），规则：
+
+- 请求行：`METHOD SP target SP HTTP/1.1`；`METHOD ∈ {GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS}`；
+  `target` 必须是 origin-form（以单个 `/` 开头，禁止 `//`）或 `*`（仅 OPTIONS）。
+  **绝对 URI、CONNECT 一律拒绝**（否则手机能把插件当开放代理）。
+- `Host` → 监听器 authority；`Origin`（若存在）→ 监听器 origin。
+- 删除：`Cookie` / `Cookie2`、`Authorization` / `Proxy-Authorization`、`Proxy-Connection`、`Keep-Alive`、
+  `TE`、`Trailer`、`X-Forwarded-*`、`Forwarded`、客户端带来的 `X-DSH-Pocket-Auth`。
+- `http` 流：`Connection: close`（删 `Upgrade`）；`ws` 流：保留 `Connection: Upgrade` 与 `Upgrade`。
+  **`kind:"ws"` 的 head 必须真的是升级请求**（`Connection` 的令牌列表含 `upgrade`，且有
+  `Upgrade: websocket`，大小写不敏感），否则 `bad-head`——否则一条不会结束的普通 HTTP 响应
+  能把流和会话永久钉住。
+- 新增：`X-DSH-Pocket-Auth: <auth>`。
+- 其余头原样保留（含 `Content-Length`、`Transfer-Encoding`、`Accept-Encoding`、`Sec-WebSocket-*`、
+  `Sec-Fetch-*`、`User-Agent`）。
+- 校验：头名 = HTTP token；头值不含 CR/LF/NUL 且 ≤ 8192 字节；头数量 ≤ 128；整段 `head` ≤ `maxHeadBytes`。
+  任一不满足 → `tunnel.abort{reason:"bad-head"}`（超长用 `head-too-large`）。
+- 鉴权：插件向宿主鉴权注册表（DSH 0.4 `connection:authentication`；≤0.3 `connection.authentication`）
+  注册一个 provider——只认 `X-DSH-Pocket-Auth`
+  与本次 bearer **恒定时间相等**的请求，返回一个 `principal:{kind:"owner"}, interactions:"answer"` 的
+  Peer（`connection.createPeer`）。**不使用**宿主启动 token / cookie；bearer 只存在于插件内存与 E2E 通道，
+  **绝不写日志、绝不落盘**；日志里不得出现请求头原文与响应体。
+  注意 bearer 以明文出现在发往监听器的请求头里：监听器应只绑回环地址、访问日志不得记录请求头；
+  监听器绑 LAN 地址时 bearer 会出网卡。
+- 连接目标**只**是 `ctx.webServer.host:port`（`https:` 监听器用 TLS 连接），永远不取请求里的地址。
+
+#### 5.15.4 流控、分块与完整性
+
+- 窗口：每流每方向初始 `windowBytes`；发送方「已发未归还」的字节数不得超过窗口，接收方发现越界
+  → `tunnel.abort{reason:"window-exceeded"}`。接收方把字节交给目标 socket 后回 `tunnel.credit`
+  （累计 ≥ 窗口一半再发，避免逐块 ack）。
+- 全局：发送方跨流在途总量 ≤ `maxInFlightBytes`，多流**轮转**调度（大下载不能饿死小 RPC）。
+- 分块：单个 `tunnel.data` 明文 ≤ `chunkBytes`（256KiB → 密文帧 ≈ 460KB < 中继 1MiB 上限）。
+  发送方可合并小写入，但不得因此给流式数据引入可见延迟。
+- 顺序：接收方必须看到 `seq` 从 1 起严格连续；缺口 / 重复 / 非整数 → `tunnel.abort{reason:"seq-gap"}`
+  （中继背压丢 `volatile` 帧时会发生，客户端据此重置该流并让页面重试）。
+  - 超时：`connectTimeoutMs` 内连不上 → `connect-failed`；`headTimeoutMs` 内没收到 `tunnel.head`
+    → `head-timeout`；`http` 流 `httpIdleMs` 内双向无数据 → `idle-timeout`；`ws` 流无空闲超时
+    （长连接本就可能长时间静默）。**已知边界**：`tunnel.credit` / `tunnel.eof` 没有 `seq`，中继背压丢
+    `volatile` 帧时接收端无法用 seq-gap 发现，发送方可能停在**窗口耗尽**（剩余额度不足以发出下一块，
+    不一定恰好等于 `windowBytes`）而 `ws` 流没有空闲超时兜底 → 客户端应做「窗口耗尽且长时间无 credit」
+    的停滞检测并重开该流（§5.15.6）。
+- 并发：活流数 > `maxStreams` → 新 `tunnel.open` 回 `tunnel.abort{reason:"too-many-streams"}`。
+
+`reason` 取值（宿主→客户端）：`connect-failed` `head-timeout` `head-too-large` `bad-head`
+`too-many-streams` `unknown-stream` `seq-gap` `window-exceeded` `idle-timeout` `upstream-reset`
+`bad-payload` `no-webserver`。客户端→宿主：`client-abort` `client-stall` `client-idle` `seq-gap`
+`client-reset`（或任意短串）。
+（`reset` **不是** abort reason：重置不发任何消息，见 §5.15.5。）
+
+#### 5.15.5 生命周期
+
+- 下列任一事件**立即销毁全部流**（不发消息）：链路断开 / 重连（`peer-left` 或中继状态变化）、
+  收到 `web.session`、收到 `web.close`、配对密钥轮换、插件卸载、宿主 Web 监听器 / connection 服务卸载。
+  客户端必须把全部流视为已死，重连后重新 `web.session`。
+- 每次重置都**轮换 bearer**（旧 bearer 立即失效；宿主同时 dispose 旧 Peer）。
+- 宿主侧会话空闲（无活流且 10 分钟无隧道消息）自动关闭会话。
+  任何 `tunnel.*` 消息（含未知子类型）都刷新这个计时器；有活流时不会空闲关闭——配对成功的客户端
+  可以据此长期保持会话（这是有意的：Web 会话期间插件不拦截瀑布，见 §5.15.1）。
+
+#### 5.15.6 客户端实现要求（Phase 2 定稿，2026-12-25；同日设备验证补订）
+
+手机侧 = **回环代理 + WebView**。WebView 只加载 `http://127.0.0.1:<port>/<prefix>/`；
+代理把每个请求变成一条隧道流（§5.15.2）。鉴权头由**插件**在重建请求头时加入（§5.15.3）——
+浏览器的 `fetch` / `new WebSocket` 都不能替页面加自定义头，所以包括 WebSocket 升级请求在内的
+**所有**请求都由代理原样送出。
+
+- **入口与回落**：链路在线时提供「网页遥控」入口；`web-unavailable`（§5.15.1）→ **隐藏入口**并回落
+  原生 UI（原生 UI 始终保留为兜底）。入口按链路代次重新判定。
+  - 只有**宿主明确回的** `web-unavailable: <六种>` 与重放后仍 `401`（`unauthorized`）才算
+    「本链路代次不可用」并隐藏入口；本地瞬时失败（链路在线但宿主尚未加入、`web.session` 超时、
+    代理绑定失败等）按**可重试失败**处理（页面给「重试」，入口不隐藏）。
+- **回环代理（强制）**：
+  - 只监听 `127.0.0.1` 的随机端口；只接受 `Host: 127.0.0.1:<port>`；请求路径必须**等于 `/<prefix>`
+    或以 `/<prefix>/` 开头**（`/<prefix>` 视为 `/`）——`prefix` 每次启动随机生成（≥128 bit，字符集
+    `[A-Za-z0-9_-]`），**无前缀的请求一律 `404`**（不回落宿主、不做任何转发）。DSH index 自带
+    `<base href="./">`，combo 脚本 / `/api` RPC / WebSocket 地址都按 `document.baseURI` 解析
+    （RPC 与 WebSocket 在发出前会去掉前导 `/`），官方支持剥离前缀的代理。
+  - 门禁拒绝一律**不转发、不开流**（补订，三端状态码统一）：`CONNECT`（**大小写不敏感**）、`Host` 不符、
+    路径无前缀、剥前缀后以 `//` 开头（含绝对形式归一化后）→ `404`；畸形请求头、非 chunked 的
+    `Transfer-Encoding` → `400`。全部计入 `gateRejected`，并把路径（截到 `?` 之前）记入
+    `gateRejectedPaths`。
+  - 剥离前缀后**原样**送出请求头与请求体（不改 Host / Origin / 路径以外的东西，由插件统一改写）。
+  - 响应头逐字回传，只允许三处改动：删 `Set-Cookie` / `Set-Cookie2`（宿主侧一律丢弃请求里的
+    `Cookie`，cookie 罐不参与鉴权）；把指向 `session.origin` 的绝对 `Location` 改写成代理前缀 URL；
+    其余（含 `Content-Length` / `Transfer-Encoding` / `Content-Encoding`）**逐字保留、不重新分帧**。
+    唯一例外：响应既没有 `Content-Length` 也没有 `Transfer-Encoding`、且不是 `HEAD` 响应时，
+    代理补 `Connection: close` 并在 `tunnel.eof` 后关闭浏览器侧连接（否则浏览器无法定界）。
+  - 每个请求一条 `http` 流（浏览器侧 keep-alive 复用与流无关）；`Upgrade: websocket` 走 `ws` 流，
+    升级响应与后续字节**双向原样直穿**（代理不解析 WebSocket 帧）。
+  - 活流数达到 `maxStreams` 时代理**排队**等待空位（排队上限 32，超出回 `503`），不向宿主硬开流。
+  - **仅 App 在前台时运行**：退后台 → 拆全部流、停代理；回前台重新 `web.session` 并让页面重载。
+- **401 重放**：页面收到宿主 `401`（bearer 已被轮换：链路重连 / 会话空闲关闭 / 配对轮换）→
+  代理对在途流发 `tunnel.abort{reason:"client-reset"}` 拆掉全部流、重新 `web.session` 一次并重放
+  该请求；仍 `401` → `unauthorized`，回落原生 UI。
+  - 重认证进行中到达的请求**排队等待**新会话（不立刻 `502`；排队上限同 `maxStreams` 队列 = 32，
+    超出回 `503`）；重开失败 → 回 `502` 并停代理（补订：三端统一）。
+  - 重放要求**请求体已收完且原始字节 ≤ 256KiB**（含 chunked 原始分帧）。`401` / `unknown-stream`
+    到达时请求体尚未收完的，代理先**停止转发**、继续从浏览器读完并捕获原始请求体（≤ 256KiB）
+    再重放；超限或浏览器连接已关 → 回 `502` 让页面重试。
+- **完整性兜底**（§5.15.4 已知边界的客户端侧）：
+  - 收到非连续 `seq` → 立即 `tunnel.abort{reason:"seq-gap"}` 并销毁该流（`http` 回 `502`，
+    `ws` 直接断开让页面重连）。
+  - 停滞检测：某流**窗口耗尽**（剩余额度不足以发出下一块，含「已发未归还 ≥ 窗口」）且 `stallMs`
+    （默认 15000）内没有收到任何
+    `tunnel.credit` / `tunnel.data` / `tunnel.eof` / `tunnel.abort` →
+    `tunnel.abort{reason:"client-stall"}` 并销毁该流。
+    （实现若按余量切片把窗口填满，`已发未归还 ≥ 窗口` 即等价于窗口耗尽；被全局
+    `maxInFlightBytes` 挡住时不单独计时。）
+  - **http 无进展兜底**：宿主 reset（§5.15.5）**不向在途流发任何消息**，所以 reset 瞬间已在途的请求
+    收不到通知（已知边界）。客户端为每条 `http` 流镜像宿主的空闲口径（**双向**，补订）：
+    `httpIdleMs`（取会话 `limits`）内既没有收到任何入站帧（`credit` / `data` / `eof` / `abort`），
+    本流也没有出站进展（`tunnel.head` 已发、或调度器又发出一块 `tunnel.data`）→
+    `tunnel.abort{reason:"client-idle"}` 并销毁该流（`http` 回 `502`）。
+    出站也算进展是为了与宿主 `idle-timeout`（§5.15.4「双向无数据」）对称：慢速上传期间宿主会收到
+    数据并续期，客户端不得因为迟迟收不到 `credit` 而误杀健康流。
+    `ws` 流**不设**这个兜底（长连接本就可能长时间静默）。
+  - **`unknown-stream` = 会话失效信号**：宿主 reset 之后新开的流会收到
+    `tunnel.abort{reason:"unknown-stream"}`（不是 401）。客户端按与 `401` 相同的口径处理：
+    拆全部流、重新 `web.session` 一次、重放该请求（仅一次；重放条件同 `401`，再失败回 `502` 不循环）。
+  - 客户端→宿主 `tunnel.abort.reason` 取值：`client-abort` / `client-stall` / `client-idle` /
+    `seq-gap` / `client-reset`。
+- **生命周期**（§5.15.5）：链路断开 / 重连 / 配对密钥轮换 → 客户端立即销毁全部流、停代理
+  （页面显示「连接已断开」）；重连后重新 `web.session`。
+- **安全**（§5.15.7）：WebView **不得**开启远程调试、**不得**暴露 JS 桥 / 文件访问；
+  日志不得记录 bearer、请求头原文、响应体。
+- **网络状态以隧道为准（客户端实现）**：DSH 壳的连接恢复循环在 `navigator.onLine === false` 时
+  发 `disconnected` 并**原地等 `online` 事件**（此后断线也不自动重试），连接指示器就停在
+  「连接异常，刷新重试」等用户手点；而在部分 WebView 里这个值**恒为 `false`**（隧道其实就绪）。
+  容器可以在页面加载完成后用**编译期固定常量脚本**读页面网络状态（在线布尔 + `online` /
+  `offline` 事件计数），在**隧道就绪**时向页面派发 `online` 事件把状态纠正回以隧道为准：
+  页面加载完成后无条件一次（幂等）、每出现新的 `offline` 事件必纠正、页面持续自报离线时按
+  有界频率纠正。这**不是** JS 桥：不得注入任何对象 / 桥方法、不得把任何动态内容或用户数据
+  拼进脚本、不得开启远程调试；日志只记布尔与计数。
+  （实现注记：`runJavaScript` 的结果按 JSON 文本回传，字符串值带外层双引号，比较前必须剥引号。）
+- **不可变静态资源缓存（客户端优化，可选）**：回环代理可以对宿主声明为不可变的静态资源做
+  **有界缓存**，避免「回前台必然整页重载」时每次重拉数 MB 首屏。这不改变本节任何强制要求——
+  端口与 `prefix` 仍**每次随机**、代理仍**仅前台运行**、门禁与响应头改写口径不变，浏览器可
+  观察行为（状态码、响应头、字节）不变。
+  - 缓存键 = 配对 `channel`（宿主身份）+ 剥前缀后的上游 target（path + query）+ `Accept-Encoding`；
+    拿不到真实宿主身份时**禁用缓存**（不得用 port / origin / 随机值兜底）。键、URL、请求头、
+    响应体**不得**进日志或统计，只记命中 / 存入次数与常驻字节数。
+  - 只在**门禁通过后**查缓存；命中时不开隧道流、不占 stream id、按原响应头回放（不计 `bytesDown`）。
+  - 只缓存：GET（无 Range、无 `Cache-Control: no-cache|no-store`、无 `Pragma: no-cache`、无请求体）
+    且响应为 `200`、无 `Set-Cookie` / `Set-Cookie2`、`Cache-Control` 含 `immutable` 或 `max-age>=3600`
+    且不含 `no-store|no-cache|private|max-age=0`、内容类型为 JS / CSS / font / image / wasm、
+    **完整收到 `tunnel.eof`** 的响应。带 `Set-Cookie` / `no-store` / `private` / `no-cache` 的一律不缓存。
+  - 有界：总量、单项与条目数都要有硬上限，超限按 LRU 淘汰；落盘必须原子（临时文件 + rename）
+    且带校验和，坏记录丢弃；任何本地存储错误**静默降级为内存缓存**，不得影响代理主链路。
+- `Sec-Fetch-*` 原样保留（§5.15.3），宿主 fence 会 403 `sec-fetch-site: cross-site` 的 API 请求；
+  页面由回环代理同源提供，API 调用天然 same-origin，跨站子资源请求在隧道里可能被 403
+  （保护性行为，不要试图绕过）。
+
+#### 5.15.7 安全不变量
+
+1. 中继只见密文；`volatile` 只影响「离线是否缓存」，不降低机密性。
+2. 手机不持有任何 DSH 凭据（无 cookie、无启动 token）；bearer 只对本插件进程有效，轮换配对密钥即失效。
+3. 手机拿到的是 **owner** 权限——与现有 App 等价，但 WebView 内任何 XSS 都等于宿主 owner；
+   因此回环代理的前缀 / Host 校验与「仅前台」不可省，WebView 不得开调试。
+4. 插件不得把隧道变成开放代理：目标地址固定、请求行只用 origin-form、方法白名单、头校验。
+5. 插件不拦截审批 / 提问瀑布（§5.15.1）——fail-open 原则不变。
+
 ## 6. Push Kit（华为推送）旁路
 
 - 配置项（插件 config）：`push.enabled`、`push.appId`、`push.clientId`、`push.clientSecret`、
@@ -883,6 +1135,9 @@ AAD     = ""   ← 注意：本 KAT 用空 AAD，便于对齐；AAD 绑定逻辑
     `agent/status`、`agent/error`）、`approval/request` 与 `user-questions/request` 瀑布答案器（§5.5）。
   - `lib/push.mjs`：Push Kit REST 发送（§6），失败静默重试一次，绝不抛出打断主流程。
   - `lib/config.mjs`：自己的 config.json 读写（0.2.0 无 settingsScope；配置面后续可加 settings.section slot）。
+  - `lib/web-tunnel.mjs`（v1.4.0）：Web 隧道（§5.15）——注册鉴权 provider
+    （`connection:authentication`（DSH 0.4）/ `connection.authentication`（≤0.3）；bearer → owner Peer）、
+    每流一条到 `ctx.webServer.host:port` 的 TCP、请求头改写、流控与轮转调度。配置项 `webTunnel`（默认 true）。
 - **安装**：用 `plugin_manager` `install_bundle` 装入当前 profile 并验证 `application: applied`。
 - **验收**：node --check 通过；协议 KAT 自测通过；安装后插件行 active；`approve` 瀑布不拦截时 `next()`
   行为不回归（参考 dsh-agent-approval 的写法与回归测试思路）。
@@ -894,6 +1149,7 @@ AAD     = ""   ← 注意：本 KAT 用空 AAD，便于对齐；AAD 绑定逻辑
   心跳、按 role 转发。
 - 交付：`server.js`（或 `src/`）、`package.json`、`README.md`（部署：systemd + Caddy 反代 WSS 的完整步骤）、
   `Dockerfile`、`test/`（用 node:test 跑：双客户端互通、离线补发、顶替、限速）。
+- v1.4.0：`frame.volatile`（离线不缓存）、`welcome.caps:["volatile"]`、`RELAY_MAX_BUFFERED_BYTES` 背压保护（§4）。
 - 验收：`npm test` 全绿；本机起服务，用 node ws 客户端模拟 host/client 走通 hello→frame→补发。
 
 ### 8.3 HarmonyOS App（dsh-remote-control-app）
@@ -922,6 +1178,8 @@ AAD     = ""   ← 注意：本 KAT 用空 AAD，便于对齐；AAD 绑定逻辑
 - Push Kit 需要 AGC 合规配置（应用包名、签名、推送权益）→ 未配置时功能禁用，不影响主链路。
 - 手机端 ArkTS 加密 API 与 Node 的 KAT 对齐是最常见的坑 → §7 测试向量是硬性验收项。
 - `approval/request` 拦截必须保证超时 `next()`；手机永远不能成为任务的单点阻塞。
+- Web 隧道（§5.15）依赖中继 `caps:["volatile"]`；老中继 / 老插件 / 老 App 任一不满足时 `web.session` 回
+  `web-unavailable`，手机回落原生 UI——原生 UI 始终是兜底，不因 Web 模式不可用而丧失遥控能力。
 
 ## 附录 A：Host API 事实（插件实现层，2026-10-20 联调实测）
 

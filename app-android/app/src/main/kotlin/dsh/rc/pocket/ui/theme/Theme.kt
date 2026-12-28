@@ -87,6 +87,7 @@ val Hairline = 1.dp
 @Immutable
 data class PocketColors(
     val bgBase: Color,
+    val webShellBg: Color,
     val bgLayer1: Color,
     val bgLayer2: Color,
     val bgOverlay: Color,
@@ -119,6 +120,8 @@ data class PocketColors(
 /** 亮色板（对应 resources/base/element/color.json）。 */
 private val LightColors = PocketColors(
     bgBase = Color(0xFFF4F5F7),
+    // 与 DSH Web 壳 body 底色一致（浅色）：网页遥控页根容器 / WebView 背景，避免状态栏色带。
+    webShellBg = Color(0xFFFFFFFF),
     bgLayer1 = Color(0xFFFFFFFF),
     bgLayer2 = Color(0xFFF0F1F4),
     bgOverlay = Color(0xFFFFFFFF),
@@ -151,6 +154,8 @@ private val LightColors = PocketColors(
 /** 暗色板（对应 resources/dark/element/color.json）。 */
 private val DarkColors = PocketColors(
     bgBase = Color(0xFF0E0F12),
+    // 与 DSH Web 壳 body 底色一致（深色）：网页遥控页根容器 / WebView 背景，避免状态栏色带。
+    webShellBg = Color(0xFF151517),
     bgLayer1 = Color(0xFF17181C),
     bgLayer2 = Color(0xFF1E2025),
     bgOverlay = Color(0xFF23252B),

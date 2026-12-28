@@ -36,9 +36,11 @@ export const ROLE_CLIENT: string = 'client';
  * （timed 超时时直接发 question.resolved，不会重发 continued）。
  */
 export const FEATURE_SESSION_STATE_V1: string = 'session-state-v1';
+/** v1.4.0（契约 §5.15.1）：Web 隧道客户端能力声明（仅信息性）。 */
+export const FEATURE_WEB_TUNNEL_V1: string = 'web-tunnel-v1';
 
 /** 本客户端在业务 hello 里声明的特性列表（契约 §5.1）。 */
-export const CLIENT_FEATURES: string[] = [FEATURE_SESSION_STATE_V1];
+export const CLIENT_FEATURES: string[] = [FEATURE_SESSION_STATE_V1, FEATURE_WEB_TUNNEL_V1];
 
 /**
  * session.prompt 的发送模式（契约 §5.1 v1.1.1）：
@@ -136,6 +138,16 @@ export const MSG_SESSION_GOAL: string = 'session.goal'; // v1.3.0：读 Host goa
 export const MSG_SESSION_GOAL_ACTION: string = 'session.goalAction'; // v1.3.0：执行目标人类操作（§5.14）
 export const MSG_PUSH_REGISTER: string = 'push.register';
 export const MSG_PING: string = 'ping';
+// v1.4.0 Web 隧道（契约 §5.15.1 / §5.15.2）：web.session 有 result 信封；
+// web.close 与全部 tunnel.* 为 volatile 无回包消息（无 result 信封）。
+export const MSG_WEB_SESSION: string = 'web.session';
+export const MSG_WEB_CLOSE: string = 'web.close';
+export const MSG_TUNNEL_OPEN: string = 'tunnel.open';
+export const MSG_TUNNEL_HEAD: string = 'tunnel.head';
+export const MSG_TUNNEL_DATA: string = 'tunnel.data';
+export const MSG_TUNNEL_CREDIT: string = 'tunnel.credit';
+export const MSG_TUNNEL_EOF: string = 'tunnel.eof';
+export const MSG_TUNNEL_ABORT: string = 'tunnel.abort';
 
 /** 业务消息 type（契约 §5，host → client）。 */
 export const MSG_RESULT: string = 'result';
@@ -174,6 +186,21 @@ export interface DshrcMsg {
   type: string;
   ts: number;
   payload: DshrcPayload;
+}
+
+/**
+ * Web 隧道的限额与超时（契约 §5.15.1，v1.4.0）。
+ * 客户端必须严格使用 `web.session` 回包里的这些值，不得写死默认值。
+ */
+export interface DshrcWebTunnelLimits {
+  chunkBytes: number;
+  windowBytes: number;
+  maxInFlightBytes: number;
+  maxStreams: number;
+  maxHeadBytes: number;
+  connectTimeoutMs: number;
+  headTimeoutMs: number;
+  httpIdleMs: number;
 }
 
 /**
@@ -285,6 +312,10 @@ export interface DshrcPayload {
   data?: DshrcValue | string;
   // ping
   pong?: number;
+  // v1.4.0 Web 隧道（§5.15.2）：tunnel.head / tunnel.data / tunnel.credit / tunnel.abort
+  head?: string;
+  reason?: string;
+  seq?: number;
 }
 
 /** result.value 的可读子集（阶段一先放会话摘要，阶段二按需扩展）。 */
@@ -402,6 +433,11 @@ export interface DshrcValue {
   received?: number;
   attachment?: DshrcUploadedAttachment;
   aborted?: boolean;
+  // v1.4.0 web.session 成功回包（§5.15.1）：origin / auth / dshVersion / limits。
+  // auth 是 bearer，只允许留在内存中透传给回环代理，绝不写日志或落盘。
+  origin?: string;
+  auth?: string;
+  limits?: DshrcWebTunnelLimits;
 }
 
 /**
@@ -833,6 +869,10 @@ export interface DshrcRelayFrame {
   seq?: number; // frame
   data?: string; // frame（base64url 密文）
   urgent?: boolean; // frame（可选）
+  // v1.4.0（契约 §4）：中继能力声明（welcome.caps，当前只有 "volatile"）
+  caps?: string[];
+  // v1.4.0（契约 §4 / §5.15）：volatile 帧离线即丢、不进中继缓存
+  volatile?: boolean;
   code?: string; // error
   message?: string; // error
   // v1.1.3（契约 §3.4.1）：hello 帧携带的会话纪元证明

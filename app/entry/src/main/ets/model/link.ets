@@ -294,6 +294,16 @@ export class DshrcLink {
   private inboundQueue: DshrcOrderedQueue = new DshrcOrderedQueue();
   /** client→host：按 seq 分配顺序串行加密并发送。 */
   private outboundQueue: DshrcOrderedQueue = new DshrcOrderedQueue();
+  // ---- v1.4.0 Web 隧道链路扩展（契约 §4 / §5.15）----
+  /** 当前连接 `welcome.caps`（字符串数组，缺省空；每条新连接重新判定）。 */
+  relayCaps: string[] = [];
+  /**
+   * 原始明文监听器（隧道帧没有 result 信封）：在 Correlator 之后、onEvent/事件总线之前调用；
+   * 返回 true 表示已消费，不再进入既有业务分发。不改变 `sid:seq` 去重与串行解密顺序。
+   */
+  private rawListeners: Array<(m: DshrcMsg) => boolean> = [];
+  /** 链路代次/会话重置通知（断开、重连、stop、peer-left、host 重连）。 */
+  private resetListeners: Array<(reason: string) => void> = [];
 
   /** UI 回调（在 UIAbility 主线程设置；WS 回调也在主线程分发）。 */
   onState: ((s: LinkState) => void) | null = null;
@@ -309,6 +319,71 @@ export class DshrcLink {
 
   getPeers(): LinkPeers {
     return this.peers;
+  }
+
+  /** v1.4.0（契约 §4）：当前连接的 `welcome.caps` 副本（缺省空数组）。 */
+  getRelayCaps(): string[] {
+    return this.relayCaps.slice();
+  }
+
+  /** 当前链路代次（每次重连/停止递增）；供入口按代次判定可用性。 */
+  getConnectionGeneration(): number {
+    return this.connectionGeneration;
+  }
+
+  /**
+   * 订阅解密后的原始业务消息（契约 §5.15.2：隧道帧无 result 信封）。
+   * 返回 true 表示已消费；不干扰既有 onEvent/事件总线（没人消费时继续分发）。
+   */
+  addRawListener(listener: (m: DshrcMsg) => boolean): void {
+    this.rawListeners.push(listener);
+  }
+
+  removeRawListener(listener: (m: DshrcMsg) => boolean): void {
+    const idx: number = this.rawListeners.indexOf(listener);
+    if (idx >= 0) {
+      this.rawListeners.splice(idx, 1);
+    }
+  }
+
+  /** 订阅链路代次失效 / 会话重置（重连、stop、peer-left、host 重连）通知。 */
+  addResetListener(listener: (reason: string) => void): void {
+    this.resetListeners.push(listener);
+  }
+
+  removeResetListener(listener: (reason: string) => void): void {
+    const idx: number = this.resetListeners.indexOf(listener);
+    if (idx >= 0) {
+      this.resetListeners.splice(idx, 1);
+    }
+  }
+
+  private notifyResetListeners(reason: string): void {
+    const listeners: Array<(reason: string) => void> = this.resetListeners.slice();
+    for (let i: number = 0; i < listeners.length; i++) {
+      try {
+        listeners[i](reason);
+      } catch (e) {
+        this.log('reset listener failed');
+      }
+    }
+  }
+
+  private setRelayCaps(raw: string[] | undefined): void {
+    const next: string[] = [];
+    if (raw !== undefined && Array.isArray(raw)) {
+      for (let i: number = 0; i < raw.length; i++) {
+        if (typeof raw[i] === 'string' && raw[i].length > 0) {
+          next.push(raw[i]);
+        }
+      }
+    }
+    this.relayCaps = next;
+  }
+
+  /** 契约 §4：只有 `welcome.caps` 声明 `volatile` 且调用方请求 volatile 时才标。 */
+  private canSendVolatile(requested: boolean): boolean {
+    return requested && this.relayCaps.indexOf('volatile') >= 0;
   }
 
   private log(line: string): void {
@@ -396,14 +471,16 @@ export class DshrcLink {
   }
 
   /** 作废旧连接的异步工作，并给新世代独立队列，避免旧积压阻塞新连接。 */
-  private invalidateAsyncFrames(): void {
+  private invalidateAsyncFrames(reason: string): void {
     this.connectionGeneration = this.connectionGeneration + 1;
     this.inboundQueue = new DshrcOrderedQueue();
     this.outboundQueue = new DshrcOrderedQueue();
+    // 契约 §5.15.5：重连/停止立即让全部隧道流失效（不发消息），先通知再复用队列。
+    this.notifyResetListeners(reason);
   }
 
   private stopInternal(reason: string): void {
-    this.invalidateAsyncFrames();
+    this.invalidateAsyncFrames(reason);
     this.clearHeartbeatTimer();
     this.clearHelloTimer();
     this.clearReconnectTimer();
@@ -451,7 +528,9 @@ export class DshrcLink {
     if (!this.shouldRun || this.cfg === null) {
       return;
     }
-    this.invalidateAsyncFrames();
+    this.invalidateAsyncFrames('new-connection');
+    // 契约 §4：每条新连接重新读取 welcome.caps（旧连接能力不外溢到新代次）。
+    this.relayCaps = [];
     // 契约 §4 v1.0.2：每条 WS 连接（含重连）生成新 sid，seq 从 1 重新开始
     this.sid = newSid();
     this.sendSeq = 0;
@@ -588,7 +667,6 @@ export class DshrcLink {
           // host（重）上线：v1.0.2 起 host 每条连接生成新 sid 并重置 seq，
           // 去重按 sid 分桶，无需清空游标（契约 §4 v1.0.2）。
           this.peers.host = true;
-          this.emitPeers();
           this.handlePeerJoined(frame).catch((e: Error) => {
             this.log('peer-joined handling failed: ' + e.message);
           });
@@ -599,6 +677,8 @@ export class DshrcLink {
         if (frame.role === ROLE_HOST) {
           this.peers.host = false;
           this.emitPeers();
+          // 契约 §5.15.5：host 离开 = 隧道会话已失效，立即销毁全部流（不发消息）。
+          this.notifyResetListeners('peer-left');
           this.log('host left');
         }
         break;
@@ -654,6 +734,8 @@ export class DshrcLink {
    */
   private async handleWelcome(frame: DshrcRelayFrame): Promise<void> {
     const generation: number = this.connectionGeneration;
+    // v1.4.0（契约 §4）：中继能力声明；旧中继不带 caps → 空数组（不开放 Web 隧道）。
+    this.setRelayCaps(frame.caps);
     const peers: DshrcRelayPeers | undefined = frame.peers;
     if (peers !== undefined) {
       this.peers = { host: peers.host, client: peers.client };
@@ -702,6 +784,12 @@ export class DshrcLink {
       this.applyMode();
       this.log('host joined (legacy peer, no proof)');
     }
+    // 契约 §5.15.5：新 host 连接代表上一代宿主会话已死 → 销毁全部隧道流（不发消息）。
+    this.notifyResetListeners('peer-joined');
+    // B1 修复：必须先 reset（让 webRemote 置 disconnected/停旧代理）再 emitPeers(true)，
+    // 这样 EVT_LINK_PEERS 只触发一次 start()，不会被随后的 reset 杀掉。
+    // 证明被拒时 acceptPeerProof 已走 rejectPeerProof（emitPeers(false) + stopInternal）。
+    this.emitPeers();
     this.maybeSendBusinessHello();
   }
 
@@ -899,6 +987,19 @@ export class DshrcLink {
     if (this.correlator.deliver(m)) {
       return;
     }
+    // v1.4.0：原始监听器（隧道帧等无 result 信封消息）；返回 true 即消费，不再进业务分发。
+    const raws: Array<(m: DshrcMsg) => boolean> = this.rawListeners.slice();
+    for (let i: number = 0; i < raws.length; i++) {
+      let consumed: boolean = false;
+      try {
+        consumed = raws[i](m) === true;
+      } catch (e) {
+        this.log('raw listener failed');
+      }
+      if (consumed) {
+        return;
+      }
+    }
     // 直接回调（兼容，sessionstore 实时更新走这条）+ 事件总线并行广播。
     if (this.onEvent !== null) {
       this.onEvent(m);
@@ -960,7 +1061,7 @@ export class DshrcLink {
    *    随后的 close 事件进来时保持 error，不再退避重连。
    */
   private onWsDown(reason: string): void {
-    this.invalidateAsyncFrames();
+    this.invalidateAsyncFrames(reason);
     this.clearHeartbeatTimer();
     this.clearHelloTimer();
     this.clearReconnectTimer();
@@ -1079,8 +1180,11 @@ export class DshrcLink {
     });
   }
 
-  /** 发送一条业务请求并等待 result（resolve 的是 result.value）。 */
-  request(type: string, payload: DshrcPayload, timeoutMs?: number): Promise<DshrcValue> {
+  /**
+   * 发送一条业务请求并等待 result（resolve 的是 result.value）。
+   * v1.4.0：可选 `volatile`（默认 false，既有调用点零改动）；仅当 caps 含 volatile 时才真正标记。
+   */
+  request(type: string, payload: DshrcPayload, timeoutMs?: number, volatile: boolean = false): Promise<DshrcValue> {
     const to: number = timeoutMs !== undefined ? timeoutMs : DEFAULT_REQ_TIMEOUT_MS;
     if (this.state !== 'online') {
       return Promise.reject(new Error('link not online'));
@@ -1089,9 +1193,27 @@ export class DshrcLink {
     if (!this.peerPvKnown) {
       return Promise.reject(new Error('peer mode unknown (host proof not received)'));
     }
+    const markVolatile: boolean = this.canSendVolatile(volatile);
     return this.correlator.request((m: DshrcMsg) => {
-      this.sealAndSend(m);
+      this.sealAndSend(m, markVolatile);
     }, type, payload, to);
+  }
+
+  /**
+   * v1.4.0（契约 §5.15.2）：发送无回包消息（web.close / tunnel.*），可标 volatile。
+   * 与普通请求共享同一出站队列 → seq 严格递增、AAD 口径不变；链路未就绪返回 false。
+   */
+  sendNoReply(type: string, payload: DshrcPayload, volatile: boolean = false): boolean {
+    if (this.state !== 'online' || !this.peerPvKnown) {
+      return false;
+    }
+    try {
+      const m: DshrcMsg = makeMsg(type, payload, util.generateRandomUUID());
+      this.sealAndSend(m, this.canSendVolatile(volatile));
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
   // ---- 契约 §5.1 client → host 业务请求封装 ----
@@ -1569,7 +1691,7 @@ export class DshrcLink {
    * 加密并发送一条业务消息（v1.0.2：sid 随帧携带，seq 每条连接从 1 递增）。
    * AAD（契约 §7）：兼容模式 = "dshrc|client|seq"；加固模式 = "dshrc|client|seq|" + 本端 sid。
    */
-  private sealAndSend(m: DshrcMsg): void {
+  private sealAndSend(m: DshrcMsg, volatile: boolean = false): void {
     const key: Uint8Array | null = this.key;
     const ws: webSocket.WebSocket | null = this.ws;
     if (key === null || ws === null || this.sid.length === 0) {
@@ -1596,6 +1718,10 @@ export class DshrcLink {
           return;
         }
         const frame: DshrcRelayFrame = { t: FRAME_FRAME, sid: sid, seq: seq, data: data };
+        // v1.4.0（契约 §4）：volatile 只影响中继离线是否缓存，密文与 AAD 口径完全不变。
+        if (volatile) {
+          frame.volatile = true;
+        }
         await this.sendRelayJson(JSON.stringify(frame));
       } catch (e) {
         const err: BusinessError = e as BusinessError;

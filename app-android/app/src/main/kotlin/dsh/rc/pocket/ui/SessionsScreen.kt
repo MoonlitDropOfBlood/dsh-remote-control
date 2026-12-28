@@ -80,6 +80,7 @@ fun SessionsScreen(
     onOpenConnections: () -> Unit,
     onOpenApprovals: () -> Unit,
     onCreateSession: () -> Unit,
+    onOpenWebRemote: () -> Unit,
 ) {
     val colors = PocketTheme.colors
     val sessions by vm.sessions.collectAsState()
@@ -88,6 +89,8 @@ fun SessionsScreen(
     val approvals by vm.approvals.collectAsState()
     val questions by vm.questions.collectAsState()
     val activeRemote by vm.activeRemote.collectAsState()
+    // v1.4.0 网页遥控入口可见性（契约 §5.15.6）：链路在线 + 中继 caps 含 volatile + 本链路代次未判不可用
+    val webRemoteVisible by vm.webRemoteEntryVisible.collectAsState()
 
     var showArchived by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
@@ -140,6 +143,20 @@ fun SessionsScreen(
                     )
                 }
                 Box(modifier = Modifier.weight(1f))
+                // 「网页遥控」入口（仅在线且本代次未判不可用时显示；不可用 → 隐藏并回落原生 UI）
+                if (webRemoteVisible) {
+                    Text(
+                        text = "网页遥控",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.brandLabel,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .padding(end = Sp.sp2)
+                            .background(colors.brandTint, RoundedCornerShape(Radius.pill))
+                            .clickable { onOpenWebRemote() }
+                            .padding(horizontal = Sp.sp2, vertical = Sp.sp1),
+                    )
+                }
                 // 连接信息胶囊 → 连接管理页
                 Row(
                     verticalAlignment = Alignment.CenterVertically,

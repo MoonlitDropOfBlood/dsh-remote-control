@@ -14,10 +14,10 @@ dsh-remote-control 的**公网 WebSocket 中继服务器**（哑管道）。
 | 方向 | 消息 | 字段 |
 |---|---|---|
 | peer→relay | `hello` | `{t, role:"host"\|"client", ch, sig, token?}` —— 连接后 10s 内必须发送 |
-| relay→peer | `welcome` | `{t, peers:{host:bool, client:bool}}` |
+| relay→peer | `welcome` | `{t, peers:{host:bool, client:bool}, caps?:string[]}`（v1.4.0 起 `caps:["volatile"]`，旧端忽略） |
 | relay→peer | `peer-joined` / `peer-left` | `{t, role}` |
-| peer→relay | `frame` | `{t, seq(number), data(base64 密文), urgent?}` |
-| relay→peer | `frame` | `{t, from, seq, data}`（原样转发，seq/data 不变） |
+| peer→relay | `frame` | `{t, sid?, seq(number), data(base64 密文), urgent?, volatile?}` |
+| relay→peer | `frame` | `{t, from, seq, data, sid?, urgent?, volatile?}`（原样转发，seq/data 不变） |
 | 双向 | `ping` / `pong` | `{t}` 应用层心跳（30s 无帧即发；90s 无任何消息判死） |
 | relay→peer | `error` | `{t, code, message}` |
 
@@ -26,10 +26,19 @@ dsh-remote-control 的**公网 WebSocket 中继服务器**（哑管道）。
 - `ch` 必须匹配 `^[A-Z2-7]{16,64}$`；同一 channel 同一 role 只允许一个活跃连接（**新连接顶掉旧连接**，旧连接收到
   `error{code:"replaced"}` 后以 4001 关闭）。
 - 对端不在线时缓存发往该端的 `frame`：**256 条 / 24h，FIFO 丢旧**；重连后补发，`urgent` 帧优先，其余按 `seq` 升序。
+- **`volatile` 帧（v1.4.0）**：`volatile:true` 的帧对端在线时原样转发（回包带 `volatile:true`）；
+  对端不在线时**直接丢弃、不进离线缓存**（不挤占普通帧的 256 条额度）。普通业务帧不得标
+  `volatile`，需要补发的仍用 `urgent`。中继依旧只做信封层判断，绝不解析 `frame.data`。
+- **`welcome.caps`（v1.4.0）**：中继能力声明，当前为 `["volatile"]`；端侧必须先看到该能力，
+  才能发送 `volatile` 帧 / 开放 Web 隧道。旧端忽略未知字段，旧中继不带 `caps`。
+- **背压保护（v1.4.0）**：转发前检查目标连接 `ws.bufferedAmount`：
+  超过 `RELAY_MAX_BUFFERED_BYTES` 时只丢弃发往该连接的 `volatile` 帧（warn 日志带 role/seq/bufferedAmount，
+  **不关连接**）；超过其 **4 倍**时给目标连接发 `{t:"error", code:"backpressure"}` 并以 close code **4003** 断开。
+  普通帧**绝不因背压被丢弃**（超过 4 倍时走断开路径）。
 - `sig` 是端到端 HMAC 握手证明（契约 §3.4）；中继没有密钥材料，**只透传不校验**。
 - `error.code` 取值：契约定义的 `bad-hello` / `rate-limited` / `channel-full`，外加顶替场景的 `replaced`
-  （契约顶替语义要求「旧连接发 error 后关闭」，`replaced` 是其具象化；`channel-full` v1 不产生——
-  单 host+client 模型下顶替语义取代了它，保留以兼容客户端）。
+  与背压场景的 `backpressure`（close 4003）（契约顶替语义要求「旧连接发 error 后关闭」，`replaced` 是其具象化；
+  `channel-full` v1 不产生——单 host+client 模型下顶替语义取代了它，保留以兼容客户端）。
 
 ## 环境变量
 
@@ -48,6 +57,7 @@ dsh-remote-control 的**公网 WebSocket 中继服务器**（哑管道）。
 | `RELAY_CACHE_LIMIT` | `256` | 离线缓存条数上限（契约值，一般不用改） |
 | `RELAY_CACHE_TTL_MS` | `86400000` | 离线缓存 TTL（24h，契约值） |
 | `RELAY_MAX_PAYLOAD` | `1048576` | 单 WebSocket 帧最大字节（1 MiB） |
+| `RELAY_MAX_BUFFERED_BYTES` | `16777216` | 目标连接背压软水位（16 MiB）：超过则丢 `volatile` 帧，超过 4 倍则 `error:backpressure` + close 4003 |
 
 ## 本地运行
 
@@ -58,7 +68,7 @@ npm install
 npm start          # 双栈监听：ws://<IPv4>:8787 与 ws://[<IPv6>]:8787 都可用
 PORT=9000 RELAY_TOKEN=$(openssl rand -hex 16) npm start
 
-npm test           # node:test 全量测试（16 项）
+npm test           # node:test 全量测试（36 项）
 npm run smoke      # 本机端到端 smoke：hello→frame 互转→断线→离线补发
 ```
 
@@ -256,7 +266,9 @@ dsh-remote-control-relay/
     ├── helpers.mjs       # 起真实子进程 + 带消息缓冲的 ws Peer
     ├── raw-socket.mjs    # 原始 TCP WS 客户端（永不 pong，用于心跳判死测试）
     ├── relay.test.mjs    # 10 项 node:test 测试
-    └── ipv6.test.mjs     # 6 项双栈测试（IPv4/IPv6 同端口共存、IPv6 loopback、跨族转发、回落）
+    ├── ipv6.test.mjs     # 6 项双栈测试（IPv4/IPv6 同端口共存、IPv6 loopback、跨族转发、回落）
+    ├── v1113.test.mjs    # 13 项 v1.1.3 证明透传 / 原生 TLS 测试
+    └── volatile.test.mjs # 7 项 v1.4.0 volatile / caps / 背压测试
 ```
 
 ## npm 安装（v1.1.3 起）

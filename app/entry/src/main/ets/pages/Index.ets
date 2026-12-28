@@ -17,11 +17,12 @@ import { KeyboardAvoidMode, promptAction } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { EventPost } from 'eventpost';
 import { HRouter } from 'hrouter';
-import { EVT_PENDING_NAV, EVT_SESSION_STATE_CHANGED } from '../model/events';
+import { EVT_LINK_STATE, EVT_PENDING_NAV, EVT_SESSION_STATE_CHANGED, EVT_WEB_REMOTE_STATE } from '../model/events';
 import { ConnectionStore, RemoteProfile, connectionStore } from '../model/connections';
 import { dshrcLink, LinkState } from '../model/link';
-import { openApprovalQueue, openConnections, openNewSession, openSessionDetail } from '../model/routes';
+import { openApprovalQueue, openConnections, openNewSession, openSessionDetail, openWebRemote } from '../model/routes';
 import { PendingNav, SessionListItem, SessionRefreshResult, SessionStore, sessionStore } from '../model/sessionstore';
+import { describeWebRemoteReason, webRemote } from '../model/webremote';
 import {
   FS_BODY,
   FS_CAPTION,
@@ -147,6 +148,10 @@ struct Index {
   @Local pendingCountSnap: number = 0;
   /** 是否处于「已归档」视图（v1.0.7：Host 权威归档，契约 §5.9）。 */
   @Local showArchived: boolean = false;
+  /** v1.4.0（契约 §5.15.6）：网页遥控入口显隐（仅链路在线 + 中继支持 volatile + 本代次未判不可用）。 */
+  @Local webEntryVisible: boolean = false;
+  /** 已提示过的不可用事件序号（只在状态新变化时 toast 一次原因）。 */
+  private lastWebUnavailableSeq: number = 0;
   /** 列表投影缓存键（listVersion + 视图；变了才重建投影）。 */
   private projKey: string = '';
   /** 列表投影缓存（不可变 items；数据没变时复用同一数组 → Repeat 不做无谓 diff）。 */
@@ -177,12 +182,21 @@ struct Index {
     EventPost.getDefault().onFromComponent(EVT_SESSION_STATE_CHANGED, this, (): void => {
       this.pendingCountSnap = this.store.pendingCount();
     });
+    // v1.4.0：网页遥控入口随链路状态/控制器状态刷新；web-unavailable 时隐藏入口并提示原因。
+    EventPost.getDefault().onFromComponent(EVT_WEB_REMOTE_STATE, this, (): void => {
+      this.syncWebEntry();
+    });
+    EventPost.getDefault().onFromComponent(EVT_LINK_STATE, this, (): void => {
+      this.syncWebEntry();
+    }, true);
     this.pendingCountSnap = this.store.pendingCount();
+    this.syncWebEntry();
     // 返回本页时刷新（hrouter 生命周期；根页未挂 NavDestination 时注册静默跳过，
     // 实际兜底是下面 onVisibleAreaChange 的「重新可见」判定）。
     HRouter.registerLifecycle(this, {
       onShown: (): void => {
         this.refreshList();
+        this.syncWebEntry();
       }
     });
   }
@@ -206,6 +220,22 @@ struct Index {
   /** 刷新会话列表（未连接时 store 内部直接跳过）。 */
   private refreshList(): void {
     this.store.refreshSessions();
+  }
+
+  /** 同步「网页遥控」入口与不可用提示（V2：把跨对象状态搬进本页 @Local 才保证刷新）。 */
+  private syncWebEntry(): void {
+    const snap = webRemote.snapshot();
+    this.webEntryVisible = webRemote.entryVisible();
+    if (snap.unavailableSeq !== this.lastWebUnavailableSeq) {
+      this.lastWebUnavailableSeq = snap.unavailableSeq;
+      if (snap.state === 'unavailable' && snap.reason.length > 0) {
+        // 回落原生 UI：提示原因（含原始 reason 便于排障），原生会话列表仍可正常使用。
+        promptAction.showToast({
+          message: '网页遥控不可用：' + describeWebRemoteReason(snap.reason) + '（' + snap.reason + '）',
+          duration: 3500
+        });
+      }
+    }
   }
 
   /**
@@ -391,6 +421,20 @@ struct Index {
           })
       }
       Blank()
+      if (this.webEntryVisible) {
+        Text('网页遥控')
+          .fontSize(FS_SMALL)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.brand_label'))
+          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+          .margin({ right: SP_2 })
+          .borderRadius(RADIUS_PILL)
+          .backgroundColor($r('app.color.brand_tint'))
+          .maxLines(1)
+          .onClick((): void => {
+            openWebRemote();
+          })
+      }
       Row() {
         Circle({ width: 7, height: 7 }).fill(linkStateColor(this.store.linkState))
         Text(linkStateText(this.store.linkState))
@@ -605,6 +649,7 @@ struct Index {
         if (isExpanding && currentRatio > 0.9) {
           this.refreshList();
           this.consumePending();
+          this.syncWebEntry();
         }
       })
     }

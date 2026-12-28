@@ -27,12 +27,24 @@
  *    递增顺序完成加密并调用 WebSocket send」）由 `sendLock` 临界区保证；
  *    接收保序由 OkHttp 单读线程上的同步解密+分发保证。
  *  - 事件分发在 WS 读线程上**同步**调用 Listener.onEvent（顺序 = WS 到达顺序）。
+ *
+ * v1.4.0 Web 隧道（契约 §4 / §5.15）：
+ *  - `welcome.caps`（字符串数组，缺省为空）→ 暴露只读 `relayCaps: StateFlow<Set<String>>`；
+ *    断线/重连/stop 时清空。
+ *  - 业务帧可选 `volatile: Boolean`（默认 false）→ 仅当为 true 时在中继 `frame` 顶层加
+ *    `"volatile": true`；明文与 AAD 口径不变（volatile 只是中继帧字段）。
+ *  - 三种发送能力：`request(..., volatile)`（带 result 信封）、`sendMessage(...)`（无回包，
+ *    web.close / tunnel.* 用）、`addMessageListener`（入站原文访问，不影响既有分发与去重）。
+ *  - 连接代次失效时通知 `addResetListener`（重连/断线/stop/peer-left/终局错误）。
  */
 package dsh.rc.core
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
@@ -90,8 +102,18 @@ interface LinkListener {
     fun onLog(line: String) {}
 }
 
-/** 链路错误（终局/瞬时）。 */
-class LinkException(message: String) : Exception(message)
+/**
+ * 链路错误（终局/瞬时）。
+ *
+ * v1.4.0：`code` / `detail` 保留宿主 result.error 的原始 `{code, message}`，供 Web 隧道
+ * 区分 `web-unavailable` 的六种 message（契约 §5.15.1）。`message` 仍是 "code: message" 形状，
+ * 既有调用点不受影响。
+ */
+class LinkException(
+    message: String,
+    val code: String = "",
+    val detail: String = ""
+) : Exception(message)
 
 /**
  * DSH 中继链路。状态迁移：
@@ -149,6 +171,50 @@ class DshrcLink(
     fun removeListener(l: LinkListener) {
         listeners.remove(l)
     }
+
+    // ---- v1.4.0：入站原始监听 / 连接代次失效通知 / 中继能力（契约 §4 / §5.15） ----
+
+    private val messageListeners = java.util.concurrent.CopyOnWriteArrayList<(DshrcMsg) -> Unit>()
+    private val resetListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
+
+    /**
+     * 注册入站**原始**业务消息监听器（每一条解密成功的消息都会调用，包括 `result` 信封）。
+     * 用于 Web 隧道帧（`tunnel.*` 没有 result 信封）。监听器异常被捕获，不影响
+     * `Store` 既有事件分发 / result 关联 / 去重（去重发生在解密之前，不变）。
+     */
+    fun addMessageListener(l: (DshrcMsg) -> Unit) {
+        messageListeners.addIfAbsent(l)
+    }
+
+    /** 注销入站原始监听器。 */
+    fun removeMessageListener(l: (DshrcMsg) -> Unit) {
+        messageListeners.remove(l)
+    }
+
+    /**
+     * 注册连接代次失效回调：重连 / 断线 / stop / start 重启 / 对端下线(peer-left) /
+     * 终局错误时触发（契约 §4 v1.1.7 / §5.15.5）。回调参数是简短原因串（不含任何敏感数据）。
+     */
+    fun addResetListener(l: (String) -> Unit) {
+        resetListeners.addIfAbsent(l)
+    }
+
+    /** 注销连接代次失效回调。 */
+    fun removeResetListener(l: (String) -> Unit) {
+        resetListeners.remove(l)
+    }
+
+    /** 当前连接代次（每次重连/stop 递增）。 */
+    val generation: Long get() = connectionGeneration
+
+    private val _relayCaps = MutableStateFlow<Set<String>>(emptySet())
+
+    /**
+     * 中继能力声明（契约 §4 v1.4.0 `welcome.caps`，缺省为空集）。
+     * 只有含 `"volatile"` 时才允许发送 `volatile` 帧并开放 Web 隧道（契约 §5.15.1）。
+     * 断线 / 重连 / stop 时清空。
+     */
+    val relayCaps: StateFlow<Set<String>> = _relayCaps.asStateFlow()
 
     // ---- 运行时状态 ----
 
@@ -271,12 +337,25 @@ class DshrcLink(
         connectOnce()
     }
 
-    private fun invalidateAsyncFrames() {
+    private fun invalidateAsyncFrames(reason: String) {
         connectionGeneration++
+        notifyReset(reason)
+    }
+
+    /** 通知代次失效（不改代次号；peer-left 用）。 */
+    private fun notifyReset(reason: String) {
+        for (l in resetListeners) {
+            try {
+                l(reason)
+            } catch (e: Exception) {
+                log("reset listener error: ${e.message}")
+            }
+        }
     }
 
     private fun stopInternal(reason: String) {
-        invalidateAsyncFrames()
+        invalidateAsyncFrames(reason)
+        _relayCaps.value = emptySet()
         heartbeatJob?.cancel(); heartbeatJob = null
         helloJob?.cancel(); helloJob = null
         reconnectJob?.cancel(); reconnectJob = null
@@ -298,7 +377,9 @@ class DshrcLink(
     private fun connectOnce() {
         val cfg = this.cfg ?: return
         if (!shouldRun) return
-        invalidateAsyncFrames()
+        invalidateAsyncFrames("connect")
+        // 新连接在收到 welcome 之前没有能力声明（契约 §4 v1.4.0）。
+        _relayCaps.value = emptySet()
         // 契约 §4 v1.0.2：每条 WS 连接（含重连）生成新 sid，seq 从 1 重新开始
         this.sid = newSid()
         this.sendSeq = 0
@@ -410,6 +491,8 @@ class DshrcLink(
                     hostOnline = false
                     emitPeers()
                     log("host left")
+                    // 契约 §5.15.5：对端离线 → 隧道全部流失效（不发消息）。
+                    notifyReset("peer-left")
                 }
             }
 
@@ -451,6 +534,9 @@ class DshrcLink(
      *  - 对端在线但没带证明 → 旧端（pv 视为 1）→ 兼容模式。
      */
     private fun handleWelcome(frame: JsonObject, generation: Long) {
+        // 契约 §4 v1.4.0：welcome.caps 为中继能力声明（字符串数组，缺省为空）。
+        _relayCaps.value = frame.strList("caps").toSet()
+        if (_relayCaps.value.isNotEmpty()) log("relay caps: ${_relayCaps.value.sorted().joinToString(",")}")
         val peers = frame.objOrNull("peers")
         if (peers != null) {
             hostOnline = peers.bool("host")
@@ -639,6 +725,14 @@ class DshrcLink(
             return
         }
         val msg = DshrcMsg.fromJson(obj)
+        // v1.4.0：原始消息监听器（Web 隧道帧）先看；异常不影响既有分发与去重。
+        for (l in messageListeners) {
+            try {
+                l(msg)
+            } catch (e: Exception) {
+                log("message listener error: ${e.message}")
+            }
+        }
         if (deliverResult(msg)) return
         for (l in listeners) l.onEvent(msg)
     }
@@ -683,7 +777,8 @@ class DshrcLink(
      *  - 终局态（stopped / error / shouldRun=false）**一律不置 reconnecting**。
      */
     private fun onWsDown(generation: Long, reason: String) {
-        invalidateAsyncFrames()
+        invalidateAsyncFrames(reason)
+        _relayCaps.value = emptySet()
         heartbeatJob?.cancel(); heartbeatJob = null
         helloJob?.cancel(); helloJob = null
         reconnectJob?.cancel(); reconnectJob = null
@@ -786,8 +881,35 @@ class DshrcLink(
     suspend fun request(
         type: String,
         payload: JsonObject,
-        timeoutMs: Long = DEFAULT_REQ_TIMEOUT_MS
-    ): JsonObject = requestInternal(type, payload, timeoutMs, connectionGeneration)
+        timeoutMs: Long = DEFAULT_REQ_TIMEOUT_MS,
+        volatile: Boolean = false
+    ): JsonObject = requestInternal(type, payload, timeoutMs, connectionGeneration, volatile)
+
+    /**
+     * 发一条**无回包**的业务消息（fire-and-forget；契约 §5.15.1 `web.close` / §5.15.2 `tunnel.*` 用）。
+     *
+     * 与 [request] 共用 `sendLock` 的保序链（seq 分配 → 加密 → ws.send 严格递增），
+     * AAD 口径不变。`volatile=true` 时中继帧顶层带 `"volatile": true`（默认 false，
+     * 只应在本端已看到 `relayCaps` 含 `"volatile"` 时传 true）。
+     *
+     * @return 是否已交给链路发送（链路不在线 / 对端 pv 未知 / 代次失效 → false）。
+     */
+    fun sendMessage(type: String, payload: JsonObject, volatile: Boolean = false): Boolean {
+        if (state != LinkState.ONLINE || !peerPvKnown) return false
+        val msg = DshrcMsg(
+            id = UUID.randomUUID().toString(),
+            type = type,
+            ts = System.currentTimeMillis(),
+            payload = payload
+        )
+        return try {
+            sealAndSend(msg, connectionGeneration, volatile)
+            true
+        } catch (e: Exception) {
+            log("sendMessage $type failed: ${e.message}")
+            false
+        }
+    }
 
     // ---- v1.3.0 契约请求（§5.12 待答交互 / §5.13 Todo / §5.14 Goal） ----
 
@@ -822,7 +944,8 @@ class DshrcLink(
         type: String,
         payload: JsonObject,
         timeoutMs: Long,
-        generation: Long
+        generation: Long,
+        volatile: Boolean = false
     ): JsonObject {
         if (state != LinkState.ONLINE) throw LinkException("link not online")
         // 契约 §3.4.1：还不知道对端 pv → 不知道该用哪种 AAD → 不能发业务帧。
@@ -837,7 +960,7 @@ class DshrcLink(
             payload = payload
         )
         try {
-            sealAndSend(msg, generation)
+            sealAndSend(msg, generation, volatile)
             log("request sent: $type")
         } catch (e: Exception) {
             pending.remove(id)
@@ -864,8 +987,10 @@ class DshrcLink(
             p.deferred.complete(msg.payload.obj("value"))
         } else {
             val err = msg.payload.objOrNull("error")
-            val text = if (err != null) "${err.str("code")}: ${err.str("message")}" else "remote error"
-            p.deferred.completeExceptionally(LinkException(text))
+            val code = err?.str("code") ?: ""
+            val detail = err?.str("message") ?: ""
+            val text = if (err != null) "$code: $detail" else "remote error"
+            p.deferred.completeExceptionally(LinkException(text, code, detail))
         }
         return true
     }
@@ -886,7 +1011,7 @@ class DshrcLink(
      * 发送保序（契约 §4 v1.1.7）：`sendLock` 临界区内完成 **seq 分配 → 加密 → ws.send**，
      * 保证严格按 seq 递增顺序发送（后一 seq 不得越过前一 seq）。
      */
-    private fun sealAndSend(msg: DshrcMsg, generation: Long) {
+    private fun sealAndSend(msg: DshrcMsg, generation: Long, volatile: Boolean = false) {
         val key = this.key ?: throw LinkException("link not ready")
         val wsRef = ws ?: throw LinkException("link not ready")
         if (sid.isEmpty()) throw LinkException("link not ready")
@@ -909,6 +1034,8 @@ class DshrcLink(
                 put("sid", sidVal)
                 put("seq", seq)
                 put("data", data)
+                // 契约 §4 v1.4.0：仅 volatile=true 时带该字段（缺省保持旧帧形状）。
+                if (volatile) put("volatile", true)
             }
             wsRef.send(frame.toString())
         }

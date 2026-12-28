@@ -720,3 +720,287 @@ v1.1.4 的接线（`pages/SessionDetailPage.ets` 的 `applyMarkdownTheme(ctrl, d
   （防止有人又把自绘菜单加回来）。
 - **真机已验**（HUAWEI Mate 70）：长按正文/思考块 → 库自带选区 + 复制条；长按用户气泡 /
   工具参数输出 → 系统选区菜单，均可复制。
+
+## v1.4.0（Phase 2，2026-12-25）：网页遥控（契约 §4 / §5.15）
+
+手机把 DSH Web 壳原样放进 ArkWeb：`WebView → 127.0.0.1 回环代理 → tunnel.*（E2E、volatile）`。
+原生 UI 始终保留兜底；Web 隧道仅在 App 前台、页面显示时运行。
+
+### 文件与职责
+
+| 文件 | 职责 |
+|---|---|
+| `model/protocol.ets` | v1.4.0 线类型：`DshrcWebTunnelLimits`、`web.session`/`web.close`/`tunnel.*` 常量、`DshrcRelayFrame.caps/volatile`、`DshrcValue.origin/auth/limits` |
+| `model/link.ets` | 读 `welcome.caps` → 公开 `relayCaps`；`request(..., volatile?)`（默认 false，旧调用零改动）；`sendNoReply(type,payload,volatile)`；原始明文监听器 `addRawListener/removeRawListener`（隧道帧无 result 信封，返回 true 即消费，不干扰 `sid:seq` 去重/串行解密）；`addResetListener` 在重连/停止/peer-left/host 重连时代次失效通知 |
+| `model/webtunnel.ets` | `WebTunnelClient` / `WebTunnelStream` / `WebTunnelStreamListener`：web.session 协商、多路流、窗口/信用/全局在途轮转、seq 连续性、停滞检测、生命周期静默重置；`isWebUnavailableMessage` + 六种 `WEB_UNAVAILABLE_MESSAGES` |
+| `model/webtunnel-plan.ts` | **纯 TS**（Node 契约测试共用）：`gateHttpRequest`（门禁/请求行归一化/CL/TE 解析）、`rewriteResponseHead`（响应头三处改动）、`TunnelChunkedParser`（chunked 边界状态机）、`REPLAY_BODY_LIMIT=256KiB`、`MAX_BUFFERED_BYTES=8MiB`、`gatePathOfTarget/bestEffortGatePath`、`rewriteLocationValue` |
+| `model/loopbackproxy.ets` | `LoopbackProxy`：仅 127.0.0.1 随机端口 + 随机 prefix；gate 404；HTTP/1.1 keep-alive、CL/chunked 原样流式、响应头最小改动、WS 原始直穿、maxStreams FIFO 排队 32/503、401 一次重放、`stats()`（含 `gateRejected` / `gateRejectedPaths` 与别名 `rejectedPaths`） |
+| `model/webremote.ets` | `WebRemoteController` 单例 `webRemote`：TunnelClient + LoopbackProxy + 页面/App 前后台/链路代次可用性协调；`WebRemoteSnapshot`、`describeWebRemoteReason` |
+| `pages/WebRemotePage.ets` | ArkWeb 容器与状态 UI（加载中/已就绪/失败原因+返回原生/链路断开+重试）；安全属性、平台回调包装、返回键先 WebView 后退；`// @Route({ name: 'web_remote' })` |
+| `model/events.ets` | 新增 `EVT_WEB_REMOTE_STATE` / `postWebRemoteState`（页面/首页把 `webRemote.snapshot()` 搬进自己的 `@Local`） |
+| `model/routes.ets` + `router_map.json` | `ROUTE_WEB_REMOTE = 'web_remote'`、`openWebRemote()`；router_map 由 hrouter 编译期生成（现含 web_remote 项） |
+| `pages/Index.ets` | 顶栏「网页遥控」入口：仅当 `webRemote.entryVisible()`（链路 online + relayCaps 含 volatile + 本代次未判不可用）；`unavailableSeq` 变化时 toast 原因并隐藏入口，原生 UI 兜底 |
+| `entryability/EntryAbility.ets` | `onForeground/onBackground` 调 `webRemote.onAppForeground()/onAppBackground()` |
+| `app/web-tunnel-contract-test.mjs` | Node 离线回归：纯 TS 与 `e2e/loopback-proxy.mjs` 纯函数差分对拍 + 源码防回退断言（B0/B1/S5/V2/日志安全） |
+| `app/web-tunnel-mutation-test.mjs` | 变异自检：复制 `app/entry/src/main/ets` 到临时目录注入 7 个回退变异，逐个必须让契约脚本变红 |
+
+### 对外给页面层的 API（签名）
+
+```ts
+// model/webremote.ets
+export type WebRemoteState = 'idle'|'starting'|'ready'|'failed'|'disconnected'|'unavailable'|'stopped';
+export interface WebRemoteSnapshot { state: WebRemoteState; reason: string; url: string; unavailableSeq: number; }
+export function describeWebRemoteReason(raw: string): string;
+export class WebRemoteController {
+  snapshot(): WebRemoteSnapshot;
+  entryVisible(): boolean;      // online && relayCaps 含 volatile && 本链路代次未判不可用
+  onPageShown(): void;          // 幂等：显示时启动代理 + web.session
+  onPageHidden(): void;         // 拆全部流 + web.close + 停代理
+  retry(): void;                // 链路断开页的「重试」
+  onAppForeground(): void;      // 回前台重新 web.session（页面收到新 URL 后重载）
+  onAppBackground(): void;      // 退后台拆流停代理
+  logSafeStats(where: string): void; // 安全计数写日志（无 bearer/头/体/query）
+}
+export const webRemote: WebRemoteController;
+
+// model/routes.ets
+export function openWebRemote(): void;
+
+// model/webtunnel.ets（代理/模型层）
+export const WEB_UNAVAILABLE_MESSAGES: string[]; // no-webserver/no-connection/disabled/no-auth-provider/not-ready/relay-no-volatile
+export function isWebUnavailableMessage(msg: string): boolean;
+export class WebTunnelClient {
+  constructor(link?: DshrcLink, stallMs?: number); // stallMs 默认 15000
+  async openSession(timeoutMs?: number): Promise<WebTunnelSession>;
+  closeSession(): void; closeSessionIf(session: WebTunnelSession | null): void;
+  reset(reason: string): void; abortAllStreams(reason: string): void;
+  openStream(kind: 'http'|'ws', listener: WebTunnelStreamListener): WebTunnelStream;
+  hasSession(): boolean; getSession(): WebTunnelSession | null; getLimits(): DshrcWebTunnelLimits | null;
+  activeStreamCount(): number; bufferBudget(): WebTunnelBufferBudget;
+}
+export class WebTunnelStream {
+  sendHead(head: string): boolean; write(data: Uint8Array): boolean; eof(): void; abort(reason: string): void;
+  ackDelivered(bytes: number): void; // 浏览器 send 成功后调用，累计 ≥ windowBytes/2 才回 credit
+}
+export class WebTunnelBufferBudget { reserve(bytes: number): boolean; release(bytes: number): void; usedBytes(): number; limitBytes(): number; }
+export function headerHasToken(values: string[], token: string): boolean; // webtunnel-plan.ts 等纯函数
+```
+
+### Phase 2 约定（逐条对齐契约 §4 / §5.15.6）
+
+- **协商**：仅当 `relayCaps` 含 `"volatile"` 才发 `web.session`（请求/回包都标 volatile）；否则不发、直接
+  `web-unavailable: relay-no-volatile`。`limits` 严格取回包 8 个字段（正整数校验后逐字段复制，不写死）；
+  `auth` 只留内存、绝不写日志/落盘；日志只含 origin/dshVersion/limits/id/kind/字节数/reason。
+- **流控/完整性**：每流每方向 `windowBytes`；`ackDelivered` 累计到 `>= ceil(windowBytes/2)` 才发 credit；
+  全局在途 `<= maxInFlightBytes`，`pump()` 每轮每流最多一帧且轮转起点 `rrCursor` 逐轮后移（大流不饿死小流）；
+  `data` 用 canonical 标准 base64，明文 `<= chunkBytes`，seq 每流每方向从 1 连续；**只有**入站 seq 不连续
+  （缺口/重复/非整数）→ `tunnel.abort{reason:"seq-gap"}` 并销毁该流；非 canonical base64、超 `chunkBytes`、
+  越接收窗口、data 非字符串等其它入站违例 → `client-abort`（与 Kotlin/参考实现一致）。发端在 `outstanding >= windowBytes` 时启动
+  停滞计时（`stallMs` 默认 15000）；收到本流任何 `credit/data/eof/abort` 续期；到期仍满窗 →
+  `tunnel.abort{reason:"client-stall"}` 并销毁。宿主 abort reason **原样**经 `byHost=true` 暴露。
+  客户端 abort reason 用 `client-abort` / `client-stall` / `client-idle` / `seq-gap`（允许集含 `client-reset`）。
+  **http 无进展兜底（client-idle，补订，双向）**：`WebTunnelStream.armIdleTimer()` /
+  `touchInboundActivity()` / `touchOutboundActivity()` / `clearIdleTimer()` 为每条 **http** 流镜像宿主空闲口径——
+  `httpIdleMs` 严格取会话 `limits`（不写死），开流即计时；本流收到任何入站帧（`data` / `credit` / `eof` /
+  `abort`，含非法 credit/data 帧）**或**本流有出站进展（`tunnel.head` 已发 / 调度器又发出一块 `tunnel.data`）
+  都重置计时；到期既无入站也无出站进展 → `tunnel.abort{reason:"client-idle"}` + 销毁流（代理对未回头部的
+  http 回 502，已回头的直接断浏览器连接）。**ws 流不设该兜底**；与 `client-stall` 的区别是 client-idle 不看窗口、
+  只看 http 流整体（双向）有无进展。慢速上传只有出站进展不得被误杀。
+- **缓冲硬上限（S4）**：`WebTunnelStream.queue` + `ProxyExchange.pendingBody` + keep-alive `headerBuf` 共享
+  `WebTunnelBufferBudget`，合计 ≤ `MAX_BUFFERED_BYTES`（8MiB）；超限 → `tunnel.abort{client-abort}` +
+  浏览器 502（已回头部则断连），`stats.bufferOverflows` 只记次数；`queue` 在出队/清空释放，`pendingBody` 在
+  移交流/取消释放，`headerBuf` 在切走/关闭释放。
+- **生命周期**：link 代次失效/重连/peer-left/peer-joined/配对轮换 → 立即**静默**销毁全部流；
+  `openSession` 重新 web.session 前先静默清流；`closeSession()` 先发 `web.close`（volatile、无回包）再静默清空。
+  `openSession` 带 `sessionEpoch`、控制器带 `runToken`：迟到的 web.session 结果/旧代理 start 结果不得覆盖或
+  关闭更新的会话（旧代理过期只用 `discard()` 关自身监听，不碰共享 TunnelClient）。停止/隐藏后才成功的
+  `web.session` 由 `OpenSession` 的 `attempt === openAttempt` 判断后发 `web.close`（`sendOrphanWebClose`），
+  控制器在 token 过期分支再调 `closeSessionIf(session)`，不得留下宿主孤儿 Web 会话。**B1 时序**：
+  `handlePeerJoined` 必须**先** `notifyResetListeners('peer-joined')` 再 `emitPeers()`（`FRAME_PEER_JOINED`
+  不得提前 `emitPeers`）；这样 webRemote 先置 disconnected/停旧代理，再收到一次 `EVT_LINK_PEERS(true)` 只
+  `start()` 一次；页面 `failed(host-offline)` 且 host 重新上线也会自动重试。
+- **gate（强制）**：只监听 `127.0.0.1` 随机端口（先 `port:0` + `getLocalAddress()`；失败/读不回端口时高位
+  `49152–65535` 随机重试 ≤24 次）。Host 必须**精确等于** `127.0.0.1:<port>`（缺失/多值/其它 → 404）。
+  路径必须等于 `/<prefix>` 或以 `/<prefix>/` 开头（`/<prefix>` 视为 `/`）；无前缀、CONNECT（**大小写不敏感**）、
+  Host 不符、`//`（含绝对形式归一化后/剥前缀后）→ **404**；畸形请求头/非 HTTP/1.1/非法或冲突 Content-Length/
+  非 chunked 的 `Transfer-Encoding`（`chunked` 必须是最后一个编码；`gzip, chunked` 允许）→ **400**，全部计入
+  `gateRejected` 与 `gateRejectedPaths`，**不转发/不开流/不计 requests**。
+  prefix 每次启动 `toHex(randomBytes(20))`（160 bit、`[0-9a-f]`，满足 `[A-Za-z0-9_-]` 且 ≥128 bit）。
+  请求行绝对 `http(s)://` 先归一化为 origin-form；拒绝 `//`；不完整请求头超过 128KiB → 400。
+  被拒请求除 `gateRejected` 计数外，只把 pathname 截到 `?` 之前（≤256 字符）写入 `gateRejectedPaths`
+  环形缓冲（最多 16 条、去重、最近保留；`rejectedPaths` 是兼容别名；CONNECT 记 `<connect>` 占位；
+  其它非 `/` 开头记 `<other>`，空记 `<malformed>`；若 path 内出现本次 prefix 替换为 `<prefix>`）。
+  **绝不记 header/body/query/bearer/port/prefix**。
+- **门禁/响应/chunked 纯逻辑统一在 `webtunnel-plan.ts`**：ArkTS 生产路径调用 `gateHttpRequest`、
+  `rewriteResponseHead`、`TunnelChunkedParser`；`app/web-tunnel-contract-test.mjs` 直接 import 同一份 TS
+  并与 `e2e/loopback-proxy.mjs` 导出的 `gateHttpRequest` / `rewriteProxyResponseHead` / `stepChunkedBody`
+  对拍（40 门禁 + 20 响应 + 8×4 chunk 输入矩阵）。规则不要在 `loopbackproxy.ets` 里复制一份。
+- **请求转发**：请求头顺序/大小写原样保留；只重写请求行（origin-form、剥离 prefix）；CL / chunked 请求体
+  原样流式转发，**不重新分帧**；chunked 边界解析保留原始 chunk 行/数据/CRLF/trailer。每请求一条 `http` 流；
+  `Upgrade: websocket` 走 `ws` 流，101 及后续字节双向直穿（不解析 WS 帧）。
+  **B0：`http` 流一律不发 `tunnel.eof`**（请求体是否收完只由 CL/TE 定界并由客户端记录
+  `requestBodyComplete` 供重放判定；`markBodyComplete()`/`attachStream()` 不得 `stream.eof()`）。
+  浏览器关闭连接而流仍活着：**http → `tunnel.abort{reason:"client-abort"}`；ws → `tunnel.eof()`**（保留半关闭）。
+  宿主→客户端仍会对 http 响应结束发 `tunnel.eof`。
+- **响应转发**：响应头逐字回传，只允许三处改动：① 删 `Set-Cookie`/`Set-Cookie2`；② 把指向
+  `session.origin` 的绝对 `Location` 改成 **`http://127.0.0.1:<proxyPort>/<prefix>/<path><query><hash>`**
+  （与 e2e/Android 参考实现同口径）；③ 无 `Content-Length` 且无 `Transfer-Encoding` 且非 HEAD（且非 101/1xx）
+  时补 `Connection: close`——若原有 `Connection` 已含 close 则原样保留；否则移除旧 Connection 行再追加一条。
+  CL/TE/Content-Encoding 等一律不动、不重分帧；有该兜底时 `tunnel.eof` 后关浏览器连接。1xx interim（非 101）
+  同样只做 ①/②、不补 `Connection: close`，随后继续解析最终头；101 升级后 raw。响应头前 abort/eof → 502；
+  响应头后 abort → 立即断开浏览器连接。
+- **不可变静态资源内存缓存（2026-12-28）**：端口/前缀仍每次随机（§5.15.6 不变）；回环代理在
+  gate 通过后按「远程档案 `channel`（宿主身份）+ 剥前缀后的上游 target（path+query）+
+  `Accept-Encoding`」查内存缓存。仅 GET（无 Range / 无 `no-cache|no-store` / `Pragma: no-cache`、
+  无请求体）、200、无 `Set-Cookie`、`Cache-Control` 含 `immutable` 或 `max-age>=3600` 且不含
+  `no-store|no-cache|private|max-age=0`、内容类型为 JS/CSS/font/image/wasm、完整 eof 的响应入缓存；
+  总 ≤32MiB / 单项 ≤12MiB / ≤256 项，LRU 淘汰；超限流式响应放弃缓存但不影响浏览器。命中复用
+  `ProxyExchange.handleData/handleEof` 同一状态机回放（保存 Connection 调整前的原始响应头），
+  不开流、不占 stream id、不计 `bytesDown`；缓存由 `WebRemoteController` 跨会话持有，`channel`
+  为空则禁用（不拿 port/origin 兜底）。规则纯函数在 `model/webassetcache-plan.ts`（Node 单测），
+  状态封装在 `model/webassetcache.ets`。**磁盘持久化（2026-12-28）**：`EntryAbility.onCreate` 调
+  `webRemote.attachContext(this.context)`，缓存目录 `<filesDir>/web-asset-cache/`（非 cacheDir）；
+  未绑定 context 时纯内存、不触碰 fs；首次代理构造/首次 lookup 才懒加载（不在 App 启动加载）。
+  记录格式纯函数 `encodeWebAssetCacheRecord` / `decodeWebAssetCacheRecord` + key 稳定 hash
+  文件名 `<16hex>.bin`（magic `DAC1` + version 1 + 小端定长整数 + UTF-8 key + storedAtMs +
+  immutable + maxAgeSeconds + head + body + payload CRC32）；坏 magic/version/截断/长度不符/
+  尾随字节/checksum 不符/文件名 hash 不符均拒绝并删除文件。每次 store 成功后 temp + rename
+  原子写盘；淘汰/过期/`clear()` 删除对应文件；加载按 storedAtMs LRU 强制同一 32MiB/256 项上限
+  并删除超限文件；任何 fs 错误静默降级为内存缓存、不向代理路径抛异常；不记录 key/路径/内容。
+- **401 重放与宿主 reset**：响应 401，或宿主 `unknown-stream`（会话被静默 reset 的失效信号，契约补订）→
+  二者同口径：当前请求交接、**对在途流 `tunnel.abort{reason:"client-reset"}`** 拆全部流、重新 `web.session`
+  **一次**并重放该请求（仅一次）；重放后仍 401/仍 unknown-stream（且浏览器连接仍活）→ `unauthorized`
+  不可用并停代理（此路径同样发 `client-reset`）。请求体在流式转发同时最多捕获 **256 KiB（262144 字节）**
+  原始字节（含原样 chunked 原始帧）用于重放。**S2①**：401/unknown-stream 到达时请求体未收完 → 先停止转发
+  （`authPending=true`），继续从浏览器读完并捕获原始请求体再重放；超 256KiB 或请求体分帧错误 → 立即 502；
+  连接已关 → 清理当前请求，恢复后也不复活。**S2②**：`ProxyExchange.cancelled` 是永久取消标志，
+  `prepareForReplay()` 绝不复位；浏览器已关的 exchange 不得被重放复活，也不得把整页判 `unauthorized`。
+  重认证期间排队的请求保留到新会话后补位；开启会话失败/重放仍失败且连接仍活 → 502、对应 `unavailable`
+  原因并停代理（`host-offline`/超时等本地瞬时失败按 S1 只回 failed，不隐藏入口）。
+- **并发**：活流数达 `maxStreams`（来自回包 limits）→ FIFO 排队（队列上限 **32**）；满队 → 503 + 关连接。
+  排队/重认证期间新请求都排队，不开新流；流结束/abort 后 `pumpWaitQueue()` 补位。
+- **前台生命周期**：页面显示/切前台 → 启动代理 + web.session；页面隐藏/退后台 → 先活流 `client-abort` 再
+  `web.close`，关监听与全部浏览器连接；回前台重新 web.session（新端口/prefix）并在页面里显式 `loadUrl` 重载。
+  链路断开/重连使页面进入「连接已断开」+「重试」；host 重新上线且页面仍在前台时自动重启；重连后新链路代次
+  重新判定入口可用性。`web-unavailable`（六种宿主明确原因 / 本地 caps 缺 volatile 的 `relay-no-volatile`）
+  与重放后仍 401（`unauthorized`）→ 本代次隐藏首页入口 + toast 原因 + 页面失败提示与「返回原生界面」，
+  原生 UI 从不被禁用；**S1** 本地瞬时态（`host-offline`（链路 online 但宿主未加入/peer mode unknown）、
+  `request-timeout`、`proxy-bind-failed`、`web-session-failed/invalid`）→ 可重试 `failed`，页面覆盖层给「重试」，
+  入口不隐藏。**S6**：`failed` 覆盖层也有「重试」+「返回原生界面」。
+- **WebView 安全**：在 Web 创建前调用 `webview.WebviewController.setWebDebuggingAccess(false)`；**不注入**
+  `javaScriptProxy`/JS 桥；`.fileAccess(false)`；仅 `.javaScriptAccess(true)` + `.domStorageAccess(true)`；
+  不记录 URL/query/请求头/响应体/console 文本（`onConsoleMessage` 只记 level/line/len）。
+  **S5**：`onConsole` 必须返回 `true`（抑制系统默认 console 输出，保留自己的脱敏日志）；挂 `.onLoadIntercept`
+  `onLoadIntercept(url)` 只放行当前代理前缀 `http://127.0.0.1:<port>/<prefix>`（精确或 `/`、`?`、`#` 开头），
+  其余拦截并只记拦截计数/粗类别（不记 URL/port/prefix）。**S7**：主帧 `onErrorReceive` 忽略 `code === -3`
+  （ERR_ABORTED）；每次 `loadUrl` 前清 `loadError`。`failed`/本地失败覆盖层给「重试」（controller failed 走
+  `webRemote.retry()`；本地加载失败走重新加载）。
+  系统返回键与顶栏返回都先 `accessBackward()/backward()`，栈底才 `goBack()` 退出页面。
+- **可观测性（2026-12-25 补订）**：主文档成功 `onPageEnd`、页面加载失败、重试/重开会话/页面隐藏/退后台/
+  代理 fatal 时，`webRemote.logSafeStats(where)` 通过 `logDshrc` 输出一行安全计数：
+  `requests / responses / wsUpgrades / gateRejected / replays / aborts(按 reason：client-abort、client-reset、client-stall、
+  client-idle、seq-gap、unknown-stream、other) / bytesUp / bytesDown / activeStreams / queued / bufferOverflows /
+  cacheHits / cacheStores / cacheBytes /
+  gateRejectedPaths=[pathname…]`。`abortsByReason` 是 `stats()` 里的固定字段对象；`replays` 只在 401 /
+  unknown-stream 恢复后实际发起重放时递增；`wsUpgrades` 在转发 101 时递增；`responses` 在转发最终响应头时递增。
+  `unavailable`（六种 web-unavailable / unauthorized）与链路 reset 各只记**一条**原因字符串
+  （`web unavailable reason=…` / `link reset reason=…`）。**绝不**输出 bearer、请求头原文、请求体、响应体、query；
+  `gateRejectedPaths` 只含 `?` 之前的 pathname。设备验证时看 `webstats ... gateRejectedPaths=[...]` 可确认
+  DSH Web 壳是否发了无前缀根绝对路径请求（代理按契约回 404，不转发）。
+  `LOG` 安全扫描禁止日志行出现 bearer/auth/请求头/响应体/query/代理 port/prefix；代理启动日志只留
+  `loopback proxy started`，不输出 port/prefix。
+
+### 本页/真机踩坑与「仅真机可验」项
+
+- **外观（2026-12-28 真机）**：ArkWeb 的 `Web.darkMode` 默认 `Off` → 页面 `prefers-color-scheme`
+  恒为 light，而 DSH 壳「外观 → 跟随系统」靠它 → 必须显式 `.darkMode(WebDarkMode.Auto)`；
+  **不开** `forceDarkAccess`（壳自带深色主题，强制反色只会弄坏配色）。根容器底色用
+  `web_shell_bg`（浅 `#FFFFFF` / 深 `#151517`，= 壳 body 底色），否则状态栏露色带。
+  「网页遥控」页**不画原生标题栏**（壳自带头部，否则双标题栏），返回走系统返回键；
+  加载失败 / 链路断开由覆盖层给按钮。
+- **`navigator.onLine` 恒为 false → 壳「连接异常，刷新重试」（2026-12-28 真机）**：DSH 壳的连接
+  恢复循环（`dsh-client-connection`，`followBrowserNetwork` 默认 true）在 `navigator.onLine === false`
+  时发 `disconnected` 并原地等 `online` 事件（此后断线也不自动重试），只有手点才 `reconnect()`；
+  App 只有 `INTERNET` 权限（无 `GET_NETWORK_INFO`）时 ArkWeb 恒报 `false`。修法在
+  `WebRemotePage.ets`：页面加载完成后用固定常量脚本 `JS_NET_PROBE` 读「在线布尔 + online/offline
+  事件计数」，隧道就绪时用 `JS_DISPATCH_ONLINE` 派发 `online`（首次无条件一次 / 每出现新
+  `offline` 事件 / 自报离线按启动窗口 20s 内每 2s + 之后每 30s 安全网）。
+  ⚠️ **`runJavaScript` 的结果按 JSON 文本回传**：字符串值带外层双引号（`"false|0|0"`），不剥引号
+  就会把 `"false"` 误判成「不是 false」→ 诊断一直误报在线、纠正永不触发（实测踩过）；脚本抛错 /
+  无返回值时回调收到 `null`（不是 reject）。
+  真机验证：日志 `web navigator online=false` → `synced online with tunnel reason=first` → 壳随即
+  新开 WS；侧边栏展开（`wide`）时不再出现连接指示器。
+- **加载耗时实测（2026-12-28，Mate 70 真机）**：冷启动（进程全新 + 磁盘缓存空）25.3s /
+  `bytesDown` 5.79MB / 25 请求 / 1 次 WS 升级；进程内再次进入 1.5–1.9s / 164–169KB /
+  `cacheHits` 9–10；**重启进程后首次**（磁盘缓存命中）1.64s / 164KB / `cacheHits=10`。
+  首屏 = 4 个 plugins 合并包 5.49MB gzip + 主 JS/CSS 135KB。回前台重载是契约设计
+  （新端口 / 前缀 → 旧 URL 失效），不是 bug。
+- **API 20 `TCPSocketServer`**：`listen({ address:"127.0.0.1", port:0, family:1 })` 支持端口 0，
+  `getLocalAddress()` 取实际端口；`close()` 只关监听，**必须逐个 `TCPSocketConnection.close()`**；
+  服务端连接无 `pause()`/半关闭 API → 排队请求只能缓存在 `ProxyExchange.pendingBody`（≤32 个请求的 body），
+  浏览器侧 TCP 背压暂时只能靠 OS 接收缓冲；credit 只在 `socket.send()` Promise resolve 后归还（`ackDelivered`），
+  每条连接用 `sendTail` 串行发送以保证响应字节顺序。
+- **Socket 数据复制**：`SocketMessageInfo.message` 是 `ArrayBuffer`，先复制成独占 `Uint8Array`；
+  发响应用独立 `ArrayBuffer` 副本；不要把带 offset 的 view 直接交给 Base64Helper（会读到底层整块）。
+- **ArkWeb 回调名（API 20）**：SDK 中没有 `onTitleChange` / `onRequestFailed` / `onConsoleMessage`；平台实际是
+  `onTitleReceive(event.title)` / `onErrorReceive(request,error)` / `onConsole(event.message)`；
+  `onHttpErrorReceive(request,response)` 同名。页面用 `onTitleChange` / `onRequestFailed` / `onConsoleMessage`
+  统一处理函数包装平台回调（`onErrorReceive` 只对 `request.isMainFrame()` 切失败态，子资源失败仅记计数）。
+  `onHttpErrorReceive` 用 `response.getResponseCode()`，只记 code/是否主帧，不取/不记 response header。
+- **Web `src` 与重载**：首次 ready 才把代理 URL 写进 `@Local webUrl` 挂载 `<Web src>`；之后代理端口/prefix 变化
+  一律显式 `webCtrl.loadUrl(url)`，不依赖 `src` 响应式重载；同 URL 的恢复用 `needsReload` 标记也走 loadUrl。
+- **V2 刷新**：`webRemote.snapshot()` / `entryVisible()` 是跨对象 helper，页面与 Index 必须通过
+  `EventPost.onFromComponent(EVT_WEB_REMOTE_STATE, this, …)` 收到事件后搬进自己的 `@Local`
+  （`webEntryVisible` / `remoteState` / `webUrl` …），不能只在 build 里读 controller 字段。
+- **构建/验证**：必须 `devecocli build`（cwd=`app/`，BUILD SUCCESSFUL；Windows 用 Start-Process 包装，防
+  hvigor daemon 占住 stdout 句柄导致包装进程不退出）+ `linter-cli`（双 `--sdk-path`、`--package-manager-type ohpm`、
+  0 ERROR）+ V2 禁用词扫描 0 命中。hrouter 编译期会生成 `WebRemotePageGeneratedWrapper.ets` 并更新
+  `router_map.json`（勿手改 `_generated/`）。
+- **仅真机/模拟器可验证（构建级无法覆盖）**：NetworkKit `TCPSocketServer.listen(0)` 在真机返回的
+  `getLocalAddress().port`、回环 socket 收发/关闭/背压；ArkWeb 实际加载 `http://127.0.0.1:<port>/<prefix>/` 的
+  DSH index/combo gzip/`/api`/`/api/remote.mux` WebSocket；DSH Web 壳是否发根绝对路径请求（看
+  `stats.gateRejectedPaths`）；401 重放、Cookie 剥离、Location 绝对改写、WebSocket 双向直穿、后台/前台切换
+  拆流重载、返回键 WebView 历史后退。未在设备上跑的只能作为待验证项，不得写成已实测。
+
+### 2026-12-25 修复轮（设备 B0 + 审查 B1/S1–S9）
+
+- **B0（主文档 502 根因）**：旧实现 http 请求体收完即发 `tunnel.eof` → 宿主 `socket.end()` 半关闭 → Node HTTP
+  上游在响应前收到 FIN 结束 → 0 字节 + 宿主 eof → 代理回 502。现 `http` 流**一律不发 eof**；
+  `markBodyComplete()` 只记 `requestBodyComplete` 并唤醒 `waitBodyDrained()`；`attachStream()` 不再发 eof。
+  唯一 `.eof()` 在 `cancelExchange` 的 `exchange.kind === 'ws'` 分支（浏览器关闭 ws → eof）；http 关闭 →
+  `stream.abort('client-abort')`。
+- **B1**：`handlePeerJoined` 先 `notifyResetListeners('peer-joined')` 再 `emitPeers()`，`FRAME_PEER_JOINED`
+  不提前 emit；`EVT_LINK_PEERS(true)` 在 disconnected 或 failed(host-offline) 时只 `start()` 一次。
+- **S1/S2/S3**：见上对应条目（host-offline 可重试 failed；401/unknown-stream 排空捕获/取消不复活/client-reset；
+  满队 503 只计一次）。`openSession()` 的 `openAttempt` + `sendOrphanWebClose()` 覆盖停止后迟到成功；
+  控制器 `closeSessionIf` 兜底。
+- **S4**：8MiB `WebTunnelBufferBudget`（见上）；`stats.bufferOverflows` 只记次数。
+- **S5/S6/S7**：`onConsole` 返回 true；`.onLoadIntercept` 白名单只放行当前代理前缀（只记计数/类别）；
+  failed 覆盖层给「重试」；`onErrorReceive` 忽略 `code === -3`；`loadWebUrl` 前清 `loadError`。
+- **S8/S9**：入站非 seq 违例（非 canonical base64 / 超 chunkBytes / 越窗 / data 非字符串）→ `client-abort`；
+  `seq-gap` 仅 seq 不连续；删除重复的 `relayCaps` 注释。
+- **CLIENT_FEATURES**：`[FEATURE_SESSION_STATE_V1, FEATURE_WEB_TUNNEL_V1]`（`session-state-v1` + `web-tunnel-v1`）；
+  `v13-contract-test.mjs` 断言「包含两者且长度=2」。
+- **自动化**：
+  - `node app/web-tunnel-contract-test.mjs`（504 checks：gate 40 / response 20 / chunk 8×4 差分 + 源码断言；
+    `DSH_WEB_TUNNEL_APP_ROOT` 可指向变异副本）
+  - `node app/web-tunnel-mutation-test.mjs`（7 个变异全杀：http eof 回退 / B1 顺序回退 / onConsole false /
+    远程调试 true / 注入 V1 @State / 丢 onLoadIntercept / S8 非 seq 违例改回 seq-gap）
+  - `node app/v13-contract-test.mjs` 等既有 `app/*.mjs` 全部保持 rc=0。
+
+### 设备复测（2026-12-25，Lead，模拟器「Mate 70 Pro」/ API 20）
+
+- 环境：隔离的临时宿主（`node e2e/device-live-host.mjs --json --relay-port 18789`）+ `hdc rport tcp:18789 tcp:18789`，
+  装仓库构建的 HAP（`devecocli build` 产物；B0 修复之后构建）。**不碰**用户 DSH、不读写真实 `remote-control/config.json`。
+- **B0 已复测通过**：主文档不再 502，ArkWeb 布局树里能看到「探索未至之境 / 选择工作区 / 标准模式 / 发送消息」。
+  `webstats where=page-end requests=21 responses=16 wsUpgrades=1 gateRejected=0 replays=0
+  aborts=client-abort:1,client-reset:0,client-stall:0,client-idle:0,seq-gap:0,unknown-stream:0,other:0
+  bytesUp=3521 bytesDown=3273472 activeStreams=6 queued=0 bufferOverflows=0 gateRejectedPaths=[]`
+  （`client-abort` 是页面自己取消的请求，属正常；`activeStreams=6` 是页面加载完成时的长连接/在途流）。
+- **返回键**：先让 WebView 历史后退（本次无历史）→ 退回原生列表，`webstats where=page-hidden … activeStreams=0`。
+- **退后台**：`web remote app-background state=stopped`（拆全部流 + `web.close` + 停代理）；
+  **回前台**重新 `web.session`（新端口/前缀）并 `loadUrl` 重载，页面正常。
+- **未覆盖**：在鸿蒙上发 prompt（全新临时宿主没有工作区，DSH 壳 composer 禁用；Android 侧已验证
+  `accepted:true`）；401 重放 / `unknown-stream` 恢复（只有契约脚本与 e2e 用例覆盖）。
+- **踩坑**：换宿主后必须**新建远程档案**（或删旧档案重建）——编辑旧档案的 channel 会保留「已接受的对端纪元」，
+  与新宿主互判回退（详见根 `AGENTS.md` 与 `e2e/AGENTS.md`）。

@@ -1060,6 +1060,8 @@ export class HostBridge {
   #homeDir;
   #mkdir;
   #disposed = false; // dispose() 后禁止一切出站与拦截
+  // v1.4.0（§5.15.1）：Web 会话打开期间不拦截审批/提问瀑布（页面自己显示 DSH 审批/提问卡）
+  #webMode = false;
   // v1.1.x：每个 session 一个**统一保序**的流式缓冲（正文 + 思考共用一条队列）
   // sessionId -> { blocks: [{kind:"text"|"reasoning", text}], timer }
   // 同一 125ms 窗口内只合并**相邻同类**块；不同类各占一块 → 冲刷时严格按
@@ -1135,6 +1137,15 @@ export class HostBridge {
   }
 
   // ---- 生命周期 ------------------------------------------------------------
+
+  /**
+   * v1.4.0（§5.15.1）：Web 会话模式开关。打开时两个瀑布处理器直接 `next()`，
+   * 不拦截、不登记待答、不发事件；关闭后恢复原拦截语义。
+   * @param {boolean} active
+   */
+  setWebMode(active) {
+    this.#webMode = active === true;
+  }
 
   /** 注册全部监听；返回卸载函数（由 index.js 挂进 ctx.effect）。 */
   attach() {
@@ -4034,6 +4045,7 @@ export class HostBridge {
    * 超时/出错/取消 → return next()（绝不 fail-closed）；迟到回答回 applied:false。
    */
   async #onApprovalRequest(req, next) {
+    if (this.#webMode) return next();
     if (!this.#shouldIntercept("approval")) return next();
     const askId = randomUUID();
     const sessionId = String(req?.agent?.session?.id ?? "");
@@ -4093,6 +4105,7 @@ export class HostBridge {
 
   /** user-questions/request 拦截器（同 §5.5 语义，答案是 AskUserQuestionAnswer）。 */
   async #onQuestionRequest(req, next) {
+    if (this.#webMode) return next();
     // v1.3.0：timed 模式带 Host callId；用它作为稳定 askId，双端才能围绕
     // 同一个问题对象回答/关闭。legacy 没有 wait，仍用随机 id。
     const callId = typeof req?.wait?.callId === "string" ? req.wait.callId : "";

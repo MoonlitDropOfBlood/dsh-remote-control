@@ -34,8 +34,17 @@ object Protocol {
      */
     const val FEATURE_SESSION_STATE_V1: String = "session-state-v1"
 
+    /**
+     * Web 隧道特性标记（契约 §5.15.1 v1.4.0 `hello.features`；仅信息性，插件不据此改变行为）。
+     * 声明它 = 本客户端具备回环代理 + WebView 的 Web 模式实现。
+     */
+    const val FEATURE_WEB_TUNNEL_V1: String = "web-tunnel-v1"
+
     /** 本客户端声明的能力特性（业务 hello 带上）。 */
-    val CLIENT_FEATURES: List<String> = listOf(FEATURE_SESSION_STATE_V1)
+    val CLIENT_FEATURES: List<String> = listOf(FEATURE_SESSION_STATE_V1, FEATURE_WEB_TUNNEL_V1)
+
+    /** 中继能力声明里的 volatile 标记（契约 §4 v1.4.0）。 */
+    const val CAP_VOLATILE: String = "volatile"
 
     // ---- §3 配对与密钥 ----
 
@@ -143,6 +152,24 @@ object Protocol {
     const val MSG_QUESTION_ANSWER: String = "question.answer"
     const val MSG_PUSH_REGISTER: String = "push.register"
     const val MSG_PING: String = "ping"
+
+    // ---- §5.15 Web 隧道（v1.4.0，全部字段见表 §5.15.2） ----
+
+    /** 打开/刷新 Web 会话（带 result 信封；请求与回包由宿主标 volatile，§5.15.1）。 */
+    const val MSG_WEB_SESSION: String = "web.session"
+
+    /** 关闭 Web 会话（无回包，volatile）。 */
+    const val MSG_WEB_CLOSE: String = "web.close"
+
+    /** 失败错误码（§5.15.1）；`error.message` 六种原因见 WebTunnel。 */
+    const val ERR_WEB_UNAVAILABLE: String = "web-unavailable"
+
+    const val MSG_TUNNEL_OPEN: String = "tunnel.open"
+    const val MSG_TUNNEL_HEAD: String = "tunnel.head"
+    const val MSG_TUNNEL_DATA: String = "tunnel.data"
+    const val MSG_TUNNEL_CREDIT: String = "tunnel.credit"
+    const val MSG_TUNNEL_EOF: String = "tunnel.eof"
+    const val MSG_TUNNEL_ABORT: String = "tunnel.abort"
 
     // ---- §5 host → client ----
 

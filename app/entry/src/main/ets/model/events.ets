@@ -43,6 +43,11 @@ export const EVT_PENDING_NAV: string = 'dshrc/nav/pending';
  * 页面状态变化一定会触发重渲染（V2 最基本机制），不再依赖跨对象的观察依赖。
  */
 export const EVT_SESSION_STATE_CHANGED: string = 'dshrc/session/state';
+/**
+ * Web 遥控（v1.4.0，契约 §5.15.6）状态变化（载荷：WebRemoteState 字符串）。
+ * 页面/首页收到后用 webRemote.snapshot() 搬进自己的 @Local 快照（V2 不依赖跨对象 @Trace helper）。
+ */
+export const EVT_WEB_REMOTE_STATE: string = 'dshrc/web/state';
 
 /** 广播链路状态变化（link.ets setState 内调用；粘性补收最近一次）。 */
 export function postLinkState(state: string): void {
@@ -90,4 +95,9 @@ export function postPendingNav(sessionId: string, askId: string): void {
 /** 广播会话状态快照变化（待答交互 / 排队 / Todo / Goal）。 */
 export function postSessionStateChanged(sessionId: string): void {
   EventPost.getDefault().postNormal(EVT_SESSION_STATE_CHANGED, sessionId);
+}
+
+/** 广播 Web 遥控状态变化（首页入口显隐 / 网页遥控页状态机）。 */
+export function postWebRemoteState(state: string): void {
+  EventPost.getDefault().postNormal(EVT_WEB_REMOTE_STATE, state);
 }

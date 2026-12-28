@@ -11,6 +11,7 @@
  *   connections     连接管理（多远程 + 扫码配对）
  *   scanner         扫码配对（CameraX + ZXing）
  *   about           关于
+ *   web_remote      网页遥控（Web 隧道 + 回环代理 + WebView，契约 §5.15）
  *
  * 沉浸式：enableEdgeToEdge + 各页自行按安全区内缩（对齐 HarmonyOS v1.2.1 口径）。
  */
@@ -42,6 +43,7 @@ import dsh.rc.pocket.ui.ConnectionsScreen
 import dsh.rc.pocket.ui.NewSessionScreen
 import dsh.rc.pocket.ui.SessionDetailScreen
 import dsh.rc.pocket.ui.SessionsScreen
+import dsh.rc.pocket.ui.WebRemoteScreen
 import dsh.rc.pocket.ui.qr.PairUri
 import dsh.rc.pocket.ui.qr.PairUriResult
 import dsh.rc.pocket.ui.qr.QrScannerScreen
@@ -58,6 +60,7 @@ object Routes {
     const val CONNECTIONS = "connections"
     const val SCANNER = "scanner"
     const val ABOUT = "about"
+    const val WEB_REMOTE = "web_remote"
 
     /** 会话详情路由（sessionId 需 URL 编码）。 */
     fun session(sessionId: String): String = "session/" + Uri.encode(sessionId)
@@ -114,6 +117,7 @@ fun PocketNavHost() {
                 onOpenConnections = { nav.navigate(Routes.CONNECTIONS) },
                 onOpenApprovals = { nav.navigate(Routes.APPROVALS) },
                 onCreateSession = { nav.navigate(Routes.NEW_SESSION) },
+                onOpenWebRemote = { nav.navigate(Routes.WEB_REMOTE) },
             )
         }
         composable(
@@ -189,6 +193,9 @@ fun PocketNavHost() {
         }
         composable(Routes.ABOUT) {
             AboutScreen(vm = vm, onBack = { nav.popBackStack() })
+        }
+        composable(Routes.WEB_REMOTE) {
+            WebRemoteScreen(vm = vm, onExit = { nav.popBackStack() })
         }
     }
 }

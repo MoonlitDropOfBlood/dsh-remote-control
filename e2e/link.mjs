@@ -11,6 +11,10 @@
 //
 // 与 plugin/lib/relay-client.mjs **同口径**（模式判定 / 纪元锚点 / 暂存重试），
 // 两份实现互通的前提是逐字节一致，不是代码一致。
+//
+// v1.4.0（契约 §4 / §5.15 Web 隧道）：
+//   - send(message, urgent, volatile) 第三参 → 帧信封顶层 `volatile: true`（中继离线不缓存）
+//   - welcome.caps → `link.relayCaps`（本中继声明的扩展；当前只有 "volatile"）
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,6 +101,8 @@ export class RelayLink {
     this.peerSid = ""; // 钉扎的对端 sid（加固模式）
     this.mode = MODE_COMPAT; // compat | hardened
     this.peerRejected = false;
+    /** v1.4.0：中继在 welcome.caps 里声明的能力（旧中继不带 → 空数组）。 */
+    this.relayCaps = [];
     this.#connect();
     this.#heartbeat = setInterval(() => this.#tick(), 30000);
   }
@@ -117,6 +123,7 @@ export class RelayLink {
     this.#stashed = [];
     this.#pending = [];
     this.#readyToSend = false;
+    this.relayCaps = []; // v1.4.0：每条连接重新读 welcome.caps
     this.opts.onStatus?.("connecting");
     this.ws = new WebSocket(relayUrl);
     this.ws.addEventListener("open", () => {
@@ -345,6 +352,10 @@ export class RelayLink {
       case "welcome":
         this._tries = 0;
         this.peers = f.peers ?? this.peers;
+        // v1.4.0：中继能力声明（只收非空字符串；旧中继不带 caps）
+        this.relayCaps = Array.isArray(f.caps)
+          ? f.caps.filter((c) => typeof c === "string" && c !== "")
+          : [];
         // v1.1.3：对端证明（中继原样透传）——**先**处理证明（决定首帧的 AAD 模式），
         // 再冲刷 outbox 与业务帧队列
         if (f.peer) this.#applyPeerProof(f.peer, "welcome");
@@ -360,7 +371,7 @@ export class RelayLink {
         this.#readyToSend = true;
         const queued = this.#pending;
         this.#pending = [];
-        for (const item of queued) this.#sendFrame(item.message, item.urgent);
+        for (const item of queued) this.#sendFrame(item.message, item.urgent, item.volatile);
         break;
       case "peer-joined":
       case "peer-left": {
@@ -428,27 +439,34 @@ export class RelayLink {
     this.#sendRelay({ t: "ping" });
   }
 
-  /** 发送一条业务消息（自动加密 + sid/seq） */
-  send(message, urgent = false) {
+  /**
+   * 发送一条业务消息（自动加密 + sid/seq）。
+   * @param {object} message 明文业务消息
+   * @param {boolean} [urgent] 审批/提问帧：优先补发（契约 §4）
+   * @param {boolean} [volatile] v1.4.0：中继离线不缓存（Web 隧道帧，契约 §4 / §5.15）
+   */
+  send(message, urgent = false, volatile = false) {
     if (this.closed) return false; // 致命错误 / close() 之后不再发（也不进 outbox 缓冲）
     // 契约 §3.4.1：**welcome 之后**才发业务帧（此时才知道对端 pv → AAD 格式）。
     // 注意：不能在 send() 里就 seal —— 从 send 到真正发出之间模式可能变化
     // （welcome.peer 到达即切加固模式）→ 那样会发出用错 AAD 的帧。
     if (!this.#readyToSend) {
-      this.#pending.push({ message, urgent });
+      this.#pending.push({ message, urgent, volatile });
       return true;
     }
-    this.#sendFrame(message, urgent);
+    this.#sendFrame(message, urgent, volatile);
     return true;
   }
 
   /** 真正发一帧：分配 seq + 按**当前模式** seal（加固模式 AAD 绑定 sid） */
-  #sendFrame(message, urgent) {
+  #sendFrame(message, urgent, volatile = false) {
     this.seq += 1;
     const seq = this.seq;
     const aadSid = this.mode === MODE_HARDENED ? this.sid : undefined;
     const data = seal(this.key, this.opts.role, seq, message, undefined, aadSid);
-    this.#sendRelay({ t: "frame", sid: this.sid, seq, data, urgent });
+    const frame = { t: "frame", sid: this.sid, seq, data, urgent };
+    if (volatile) frame.volatile = true; // v1.4.0：只在需要时带，避免旧中继收到未知字段
+    this.#sendRelay(frame);
   }
 
   /** 请求-响应 */
@@ -555,8 +573,11 @@ export class LoopbackLink {
     this.mode = this.pv >= 2 && pv >= 2 ? MODE_HARDENED : MODE_COMPAT;
   }
 
-  /** 发送一条业务消息（自动加密 + seq 计数）。 */
-  send(message, urgent = false) {
+  /**
+   * 发送一条业务消息（自动加密 + seq 计数）。
+   * 第三个参数 `volatile` 只为与 RelayLink 签名一致——直连没有中继缓存，恒忽略。
+   */
+  send(message, urgent = false, volatile = false) {
     if (this.closed) return false;
     this.#seq += 1;
     // seq 必须在此刻定格：连续多次 send 会把多帧排进微任务队列，
@@ -567,6 +588,7 @@ export class LoopbackLink {
     const peer = this.#peer;
     if (peer === null) return false;
     void urgent;
+    void volatile;
     // 异步投递：模拟网络时序（不重入 send 调用栈）
     queueMicrotask(() => peer._deliver(data, seq, this.opts.role, this.sid));
     return true;

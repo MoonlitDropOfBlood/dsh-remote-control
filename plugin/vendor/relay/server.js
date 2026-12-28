@@ -2,7 +2,7 @@
 // ⚠️ 自动生成，请勿手改 —— 源文件：../relay/server.js
 // 生成方式：node scripts/vendor-relay.mjs
 // 改动源文件后必须重新生成（门禁 scripts/verify-relay-supervisor.mjs 会校验同步）。
-// source-sha256:bfab1839b8d109ce
+// source-sha256:d656d102b058dc8d
 /**
  * dsh-remote-control-relay —— 公网 WebSocket 中继服务器（哑管道）
  *
@@ -24,6 +24,8 @@
  *   RELAY_CACHE_LIMIT       离线缓存条数上限（默认 256，契约值）
  *   RELAY_CACHE_TTL_MS      离线缓存 TTL（默认 86400000 = 24h，契约值）
  *   RELAY_MAX_PAYLOAD       单帧最大字节（默认 1048576 = 1MiB）
+ *   RELAY_MAX_BUFFERED_BYTES  目标连接 ws.bufferedAmount 软水位（默认 16777216 = 16MiB；
+ *                           超水位丢 volatile 帧，超 4 倍以 error:backpressure + close 4003 断开）
  *   RELAY_TLS_CERT          可选；PEM 证书链**文件路径**（与 RELAY_TLS_KEY 同时设置才生效）
  *   RELAY_TLS_KEY           可选；PEM 私钥**文件路径**（与 RELAY_TLS_CERT 同时设置才生效）
  *
@@ -48,6 +50,8 @@ import { createServer as createHttpsServer } from 'node:https';
 /** ch 必须匹配 ^[A-Z2-7]{16,64}$ */
 export const CHANNEL_RE = /^[A-Z2-7]{16,64}$/;
 export const ROLES = /** @type {const} */ (['host', 'client']);
+/** 中继能力声明（welcome.caps，契约 §4 v1.4.0） */
+export const RELAY_CAPS = Object.freeze(['volatile']);
 
 const DEFAULTS = {
   port: 8787,
@@ -61,6 +65,7 @@ const DEFAULTS = {
   cacheLimit: 256, // 离线缓存 256 条
   cacheTtlMs: 24 * 3600 * 1000, // 24h
   maxPayload: 1024 * 1024, // 1MiB（密文帧一般很小；防御性上限）
+  maxBufferedBytes: 16 * 1024 * 1024, // 16MiB：背压软水位（契约 §4 v1.4.0）
   /**
    * 监听地址候选（按顺序尝试）：'::' = IPv6/IPv4 双栈；'0.0.0.0' = 仅 IPv4 回落。
    * 仅 IPv6 不可用（EAFNOSUPPORT/EADDRNOTAVAIL/…）时才自动回落到下一个候选。
@@ -152,6 +157,7 @@ export function loadConfig(env = process.env) {
     cacheLimit: intFromEnv(env, 'RELAY_CACHE_LIMIT', DEFAULTS.cacheLimit),
     cacheTtlMs: intFromEnv(env, 'RELAY_CACHE_TTL_MS', DEFAULTS.cacheTtlMs),
     maxPayload: intFromEnv(env, 'RELAY_MAX_PAYLOAD', DEFAULTS.maxPayload),
+    maxBufferedBytes: intFromEnv(env, 'RELAY_MAX_BUFFERED_BYTES', DEFAULTS.maxBufferedBytes),
     listenHosts: [...DEFAULTS.listenHosts],
     /** TLS 配置：null = 明文 ws://；{cert,key} = wss://（契约 §3.4.2） */
     tls: loadTlsConfig(env),
@@ -281,10 +287,61 @@ export function createRelay(overrides = {}) {
 
   /** 把发往 targetRole 的帧转发或缓存 */
   function deliverFrame(channel, targetRole, out) {
+    const volatile = out.volatile === true;
     const target = channel.conns[targetRole];
     if (target && target.ws.readyState === WebSocket.OPEN) {
+      const bufferedAmount = target.ws.bufferedAmount;
+      // 背压硬水位（v1.4.0）：超过 4 倍软水位 → 发 error:backpressure + close 4003，
+      // 立即从连接表摘除（幂等；close 事件随后到达时 detach 已跳过，不会重复清理）。
+      if (bufferedAmount > cfg.maxBufferedBytes * 4) {
+        log.warn('backpressure limit exceeded, closing connection', {
+          role: targetRole,
+          ch: target.ch,
+          seq: out.seq,
+          bufferedAmount,
+          limit: cfg.maxBufferedBytes,
+        });
+        sendJson(target, {
+          t: 'error',
+          code: 'backpressure',
+          message: `bufferedAmount ${bufferedAmount} exceeds ${cfg.maxBufferedBytes * 4}`,
+        });
+        clearTimeout(target.helloTimer);
+        detachFromChannel(target, 4003, 'backpressure');
+        conns.delete(target);
+        try {
+          target.ws.close(4003, 'backpressure');
+        } catch {
+          /* ignore */
+        }
+        // 对端不回应关闭握手时兜底强杀（unref，避免拖住进程退出）
+        const forceClose = setTimeout(() => {
+          try {
+            target.ws.terminate();
+          } catch {
+            /* ignore */
+          }
+        }, 5000);
+        forceClose.unref?.();
+        return false;
+      }
+      // 背压软水位（v1.4.0）：volatile 帧超水位直接丢弃（不关连接、不动普通帧）
+      if (volatile && bufferedAmount > cfg.maxBufferedBytes) {
+        log.warn('dropped volatile frame (backpressure)', {
+          role: targetRole,
+          seq: out.seq,
+          bufferedAmount,
+          limit: cfg.maxBufferedBytes,
+        });
+        return false;
+      }
       sendJson(target, out);
       return true;
+    }
+    // v1.4.0：volatile 帧在对端不在线时直接丢弃，绝不进离线缓存
+    if (volatile) {
+      log.debug('dropping volatile frame for offline peer', { role: targetRole, seq: out.seq });
+      return false;
     }
     // 对端不在线 → 离线缓存：256 条 / 24h，FIFO 丢旧
     const q = channel.cache[targetRole];
@@ -371,6 +428,8 @@ export function createRelay(overrides = {}) {
     const welcome = {
       t: 'welcome',
       peers: { host: channel.conns.host !== null, client: channel.conns.client !== null },
+      // v1.4.0：中继能力声明；旧端忽略未知字段
+      caps: [...RELAY_CAPS],
     };
     if (peerConn) welcome.peer = peerProofOf(peerRole, peerConn.proof);
     sendJson(conn, welcome);
@@ -427,7 +486,7 @@ export function createRelay(overrides = {}) {
         // 已经 hello 过 → 忽略（哑管道，不升级为错误）
         return;
       case 'frame': {
-        const { seq, data, urgent, sid } = msg;
+        const { seq, data, urgent, sid, volatile } = msg;
         // 只做传输层形状校验；不解析 base64 内容（端到端密文）
         if (typeof seq !== 'number' || !Number.isFinite(seq) || typeof data !== 'string') {
           log.debug('ignoring malformed frame', { ip: conn.ip, seq: typeof seq });
@@ -439,6 +498,7 @@ export function createRelay(overrides = {}) {
         // v1.0.2：sid（发送端实例 id）不透明透传，接收端做 sid:seq 去重
         if (typeof sid === 'string' && sid !== '') out.sid = sid;
         if (urgent === true) out.urgent = true;
+        if (volatile === true) out.volatile = true;
         deliverFrame(channel, otherRole(conn.role), out);
         return;
       }

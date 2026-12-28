@@ -10,6 +10,9 @@
 -->
 <resources>
     <style name="Theme.DshPocket" parent="android:Theme.Material.Light.NoActionBar">
+        <!-- API 29+：WebView 的 prefers-color-scheme / algorithmic darkening 依赖主题声明的明暗属性；
+             浅色默认主题 = true，夜间由 values-night/themes.xml 覆盖为 false。低版本系统忽略未知属性。 -->
+        <item name="android:isLightTheme">true</item>
         <!-- 沉浸式：系统栏透明，背景由 Compose 铺满（对齐 HarmonyOS v1.2.1 的沉浸式口径） -->
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>

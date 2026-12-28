@@ -22,6 +22,8 @@ export const ROUTE_APPROVAL_QUEUE: string = 'approval_queue';
 export const ROUTE_ABOUT: string = 'about';
 /** 图片大图浏览页路由名（v1.0.9：契约 §5.10）。 */
 export const ROUTE_IMAGE_VIEWER: string = 'image_viewer';
+/** 网页遥控页路由名（v1.4.0：契约 §5.15.6，WebView + 回环代理）。 */
+export const ROUTE_WEB_REMOTE: string = 'web_remote';
 
 /** 会话详情路由参数（原 SessionDetailPage 内接口迁到此处，避免 routes ↔ pages 循环引用）。 */
 export interface SessionDetailParam {
@@ -82,6 +84,11 @@ export function openImageViewer(image: DshrcImageRef): void {
     height: image.height
   };
   HRouter.build().withParam(param).push(ROUTE_IMAGE_VIEWER);
+}
+
+/** 网页遥控页（v1.4.0：契约 §5.15.6）。入口仅在链路在线且本代次可用时显示。 */
+export function openWebRemote(): void {
+  HRouter.build().push(ROUTE_WEB_REMOTE);
 }
 
 /** 返回上一页（等价原 navPathStack.pop()）。 */

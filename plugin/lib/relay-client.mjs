@@ -91,6 +91,13 @@ export class RelayClient {
   #pendingFrames = []; // 兼容模式下解不开的帧（模式切换后按加固 AAD 重试）
 
   /**
+   * v1.4.0：中继在 `welcome.caps` 声明的能力（只保留非空字符串）。
+   * Web 隧道只有在包含 `"volatile"` 时才开放（契约 §4 / §5.15.1）。
+   * @type {string[]}
+   */
+  relayCaps = [];
+
+  /**
    * 对端在线状态。只跟踪**对端**：host 角色实例只读写 peers.client，
    * client 角色实例只读写 peers.host。本端的可发送性由 #handshaken 决定
    * （welcome.peers 自己那一项是中继快照，时序上可能落后，不可当作凭据）。
@@ -150,6 +157,7 @@ export class RelayClient {
   /** 停止并释放全部资源（插件卸载 / 配置变更时调用）。 */
   close() {
     this.#closed = true;
+    this.relayCaps = [];
     if (this.#heartbeatTimer !== null) {
       clearInterval(this.#heartbeatTimer);
       this.#heartbeatTimer = null;
@@ -209,6 +217,7 @@ export class RelayClient {
     this.#seq = 0;
     this.#sid = "";
     this.#handshaken = false;
+    this.relayCaps = [];
     this.peers = { host: false, client: false };
     // 换了对端身份 → 之前的对端证明/钉扎一律作废（新连接重新握手）。
     this.#resetPeerState();
@@ -236,9 +245,10 @@ export class RelayClient {
    * （welcome 才知道对端 pv → 才知道该用哪种 AAD）。
    * @param {object} message 明文业务消息
    * @param {boolean} [urgent] 审批/提问帧标记优先补发（契约 §4）
+   * @param {boolean} [volatile] v1.4.0：对端离线时中继不缓存（契约 §4 / §5.15）
    * @returns {boolean}
    */
-  send(message, urgent = false) {
+  send(message, urgent = false, volatile = false) {
     const ws = this.#ws;
     if (this.#closed || ws === null || ws.readyState !== 1 /* OPEN */) return false;
     if (!this.#handshaken) return false; // hello 握手完成前不发业务帧
@@ -252,6 +262,7 @@ export class RelayClient {
       data: seal(this.#key, "host", this.#seq, message, undefined, aadSid),
     };
     if (urgent) frame.urgent = true;
+    if (volatile) frame.volatile = true;
     try {
       ws.send(JSON.stringify(frame));
       return true;
@@ -280,6 +291,8 @@ export class RelayClient {
 
   #connect() {
     if (this.#closed) return;
+    // v1.4.0：新连接开始即清空上一代能力声明，等新 welcome.caps。
+    this.relayCaps = [];
     const { relayUrl } = this.#opts;
     this.#setStatus("connecting");
     let ws;
@@ -430,6 +443,10 @@ export class RelayClient {
         this.#clearHelloTimer();
         this.#tries = 0; // 握手成功，退避归零
         this.#handshaken = true;
+        // v1.4.0：中继能力声明（只收非空字符串数组；缺省/非法按空处理）。
+        this.relayCaps = Array.isArray(f.caps)
+          ? f.caps.filter((c) => typeof c === "string" && c !== "")
+          : [];
         // welcome.peers 是中继的当前快照，只取**对端**那一项；本端项不可靠
         // （中继登记本端连接与计算快照之间存在竞态，可能短暂回报 false）。
         this.peers = this.#opts.role === "host"

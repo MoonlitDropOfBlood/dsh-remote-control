@@ -81,6 +81,8 @@ export function defaultConfig() {
     relayUrl: "",
     /** v1.1.1：是否由插件托管本机中继进程（随插件启动/停止）。false = 保持旧行为（外部自己起）。 */
     autoStartRelay: true,
+    /** v1.4.0（§5.15）：是否开放 Web 隧道。false = web.session 回 web-unavailable/disabled。 */
+    webTunnel: true,
     /** 中继自身鉴权 token（可选，部署方配置 RELAY_TOKEN 时填写）。 */
     relayToken: "",
     /**

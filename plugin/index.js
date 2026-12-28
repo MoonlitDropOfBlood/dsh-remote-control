@@ -41,6 +41,7 @@ import { RelayClient } from "./lib/relay-client.mjs";
 import { RelaySupervisor, shouldTickWatchdog } from "./lib/relay-supervisor.mjs";
 import { PushSender, pushConfigured, pushUnavailableReason } from "./lib/push.mjs";
 import { HostBridge, pluginVersion } from "./lib/host-bridge.mjs";
+import { WebTunnel } from "./lib/web-tunnel.mjs";
 import { buildAndroidDownload } from "./lib/downloads.mjs";
 import {
   buildPairingUri,
@@ -161,6 +162,8 @@ export function startRemoteHost(ctx, rowConfig) {
     relayProcess: null,
     /** 看门狗定时器（托管进程意外退出后自动重拉）。 */
     relayWatchdog: null,
+    /** v1.4.0（§5.15）：Web 隧道（宿主侧 provider + 流管理）。 */
+    webTunnel: null,
   };
   HOST_STATES.set(ctx, state);
 
@@ -174,6 +177,7 @@ export function startRemoteHost(ctx, rowConfig) {
   // ---- 4. 链路控制（启动 / 热更换 / 停止）------------------------------------
   /** 停止并释放当前链路（幂等；未在跑时是 no-op）。 */
   function stopLink() {
+    state.webTunnel?.reset("stop");
     const currentRelay = state.relay;
     const detach = state.detachBridge;
     state.relay = null;
@@ -290,10 +294,12 @@ export function startRemoteHost(ctx, rowConfig) {
           relayUrl: state.cfg.relayUrl,
           channel: state.cfg.channel,
         });
+        if (s !== "ready") state.webTunnel?.reset("link-" + s);
         if (s === "ready") state.bridge?.sendPushState();
       },
       onPeer: (joined, role) => {
         log("info", "peer " + (joined ? "joined" : "left"), { role });
+        if (!joined) state.webTunnel?.reset("peer-left");
       },
       onFatal: (code, message) => {
         // bad-hello / channel-full：协议级拒绝，重连无意义——停掉链路并大声说明
@@ -301,6 +307,7 @@ export function startRemoteHost(ctx, rowConfig) {
         stopLink();
       },
       onMessage: (plain) => {
+        if (state.webTunnel?.handle(plain)) return;
         state.bridge?.onPlainMessage(plain);
       },
     });
@@ -318,10 +325,23 @@ export function startRemoteHost(ctx, rowConfig) {
   state.stopLink = stopLink;
   state.ensureRelayProcess = ensureRelayProcess;
 
+  // ---- 4c. Web 隧道（v1.4.0，§5.15）-----------------------------------------
+  state.webTunnel = new WebTunnel({
+    ctx,
+    getRelay: () => state.relay,
+    log,
+    enabled: cfg.webTunnel !== false,
+    onSessionChange: (active) => state.bridge?.setWebMode?.(active),
+  });
+  state.webTunnel.attach();
+
   // ---- 5. 卸载清理（插件热卸载时释放 socket/定时器/监听）-------------------
   // 无论当前是否在跑链路都要注册：设置页稍后起链路时同样要能收回资源。
   ctx.effect(() => () => {
     stopLink();
+    // v1.4.0：卸载必须**显式撤回**宿主 connection.authentication provider（只 reset
+    // 会把一个指向已卸载插件的 provider 留在注册表里）。
+    state.webTunnel?.detach?.("stop");
     // v1.1.1：收掉**自己起的**中继子进程（只按 child handle 停，不按名字/端口杀）
     if (state.relayWatchdog) {
       clearInterval(state.relayWatchdog);

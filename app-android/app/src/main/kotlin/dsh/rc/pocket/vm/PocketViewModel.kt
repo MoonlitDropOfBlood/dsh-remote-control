@@ -20,6 +20,7 @@ package dsh.rc.pocket.vm
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dsh.rc.core.AttachmentPlan
@@ -33,8 +34,10 @@ import dsh.rc.core.FetchedImage
 import dsh.rc.core.GoalAction
 import dsh.rc.core.GoalWire
 import dsh.rc.core.HostInfo
+import dsh.rc.core.LinkException
 import dsh.rc.core.LinkConfig
 import dsh.rc.core.LinkState
+import dsh.rc.core.LoopbackProxy
 import dsh.rc.core.ModelSelection
 import dsh.rc.core.Protocol
 import dsh.rc.core.QueueItem
@@ -46,13 +49,21 @@ import dsh.rc.core.TimelineItem
 import dsh.rc.core.TimelineReasoning
 import dsh.rc.core.TimelineStep
 import dsh.rc.core.TodoState
+import dsh.rc.core.TunnelException
+import dsh.rc.core.WebAssetCache
+import dsh.rc.core.WebTunnel
+import dsh.rc.core.WebTunnelUnavailableException
 import dsh.rc.core.jsonOf
 import dsh.rc.core.int
 import dsh.rc.core.str
 import dsh.rc.pocket.PocketApp
 import dsh.rc.pocket.data.RemoteProfile
 import dsh.rc.pocket.data.RemoteRepo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.Flow
@@ -64,10 +75,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 本地待发送附件（输入框里已选、尚未提交的文件 / 图片）。
@@ -176,6 +191,101 @@ data class KatResult(
     /** 展示文案。 */
     val text: String = "KAT 自检中…",
 )
+
+/**
+ * 网页遥控页状态机（契约 §5.15.6，v1.4.0）。
+ *
+ * Idle → Starting（openSession + proxy.start）→ Ready（WebView loadUrl）
+ *   ├─ web-unavailable / unauthorized → Failed(reason)（原因 + 「返回原生界面」）
+ *   ├─ 其他启动失败 → Failed(reason)
+ *   └─ 链路断开 / 退后台 → Disconnected（「连接已断开」+「重试」）
+ */
+sealed class WebRemoteState {
+    /** 未启动（尚未进入页面 / 已离开页面）。 */
+    object Idle : WebRemoteState()
+
+    /** 正在 openSession + proxy.start。 */
+    object Starting : WebRemoteState()
+
+    /**
+     * 回环代理就绪，WebView 应加载 [url]。
+     * [url] 是 `http://127.0.0.1:<port>/<prefix>/`（仅内存；**不得写日志**）。
+     */
+    data class Ready(val url: String) : WebRemoteState()
+
+    /**
+     * 启动失败 / 不可用。[reason] 为 `web-unavailable` 六种原因之一、`unauthorized`，
+     * 或本地分类码（`web-session-timeout` / `web-session-failed` / `proxy-start-failed`）。
+     */
+    data class Failed(val reason: String) : WebRemoteState()
+
+    /** 连接已断开（链路 reset / 退后台）→ 显示「连接已断开」+「重试」。 */
+    object Disconnected : WebRemoteState()
+}
+
+/** 不可用判定只对本链路代次有效的原因集合（契约 §5.15.1 / §5.15.6）。 */
+internal val WEB_UNAVAILABLE_REASONS: Set<String> = setOf(
+    "no-webserver",
+    "no-connection",
+    "disabled",
+    "no-auth-provider",
+    "not-ready",
+    "relay-no-volatile",
+)
+
+/** 是否属于「本链路代次判不可用」（六种 web-unavailable + 401 仍失败）。 */
+internal fun isWebUnavailableReason(reason: String): Boolean =
+    reason == "unauthorized" || WEB_UNAVAILABLE_REASONS.contains(reason)
+
+/** 把失败/不可用原因映射为中文提示（契约 §5.15.1 的六种 web-unavailable + 本地失败码）。 */
+fun describeWebRemoteReason(raw: String): String = when (raw) {
+    "no-webserver" -> "主机未开启可用的 Web 服务"
+    "no-connection" -> "主机的 connection 服务不可用"
+    "disabled" -> "主机已禁用网页隧道"
+    "no-auth-provider" -> "主机鉴权提供者不可用"
+    "not-ready" -> "主机链路尚未就绪"
+    "relay-no-volatile" -> "当前中继不支持 Web 隧道（旧版中继）"
+    "unauthorized" -> "网页会话鉴权失败（401）"
+    "web-session-timeout" -> "建立网页会话超时"
+    "web-session-failed" -> "建立网页会话失败"
+    "proxy-start-failed" -> "本机回环代理启动失败"
+    else -> "网页遥控暂时不可用"
+}
+
+/**
+ * WebView 是否只允许加载回环代理入口（契约 §5.15.6）：
+ * 仅 `http://127.0.0.1:<port>/<prefix>/…`（含等价 `/<prefix>`）。
+ */
+internal fun isAllowedWebRemoteUrl(url: String?, port: Int, prefix: String): Boolean {
+    if (url.isNullOrEmpty() || port <= 0 || prefix.isEmpty()) return false
+    val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+    if (!"http".equals(uri.scheme, ignoreCase = true)) return false
+    if (uri.host != "127.0.0.1") return false
+    if (uri.port != port) return false
+    val path = uri.encodedPath ?: return false
+    return path == "/$prefix" || path.startsWith("/$prefix/")
+}
+
+/** WebView 网络错误码 → 稳定类别 token（只记类别，不记 URL/原始描述）。 */
+internal fun webErrorCategory(code: Int): String = when (code) {
+    android.webkit.WebViewClient.ERROR_HOST_LOOKUP -> "host-lookup"
+    android.webkit.WebViewClient.ERROR_UNSUPPORTED_AUTH_SCHEME -> "unsupported-auth-scheme"
+    android.webkit.WebViewClient.ERROR_AUTHENTICATION -> "authentication"
+    android.webkit.WebViewClient.ERROR_PROXY_AUTHENTICATION -> "proxy-authentication"
+    android.webkit.WebViewClient.ERROR_CONNECT -> "connect"
+    android.webkit.WebViewClient.ERROR_IO -> "io"
+    android.webkit.WebViewClient.ERROR_TIMEOUT -> "timeout"
+    android.webkit.WebViewClient.ERROR_REDIRECT_LOOP -> "redirect-loop"
+    android.webkit.WebViewClient.ERROR_UNSUPPORTED_SCHEME -> "unsupported-scheme"
+    android.webkit.WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> "ssl-handshake"
+    android.webkit.WebViewClient.ERROR_BAD_URL -> "bad-url"
+    android.webkit.WebViewClient.ERROR_FILE -> "file"
+    android.webkit.WebViewClient.ERROR_FILE_NOT_FOUND -> "file-not-found"
+    android.webkit.WebViewClient.ERROR_TOO_MANY_REQUESTS -> "too-many-requests"
+    android.webkit.WebViewClient.ERROR_UNSAFE_RESOURCE -> "unsafe-resource"
+    android.webkit.WebViewClient.ERROR_UNKNOWN -> "unknown"
+    else -> "code-$code"
+}
 
 /**
  * 全局 ViewModel（整个 App 共用一个实例，由 Activity 的 ViewModelStore 持有）。
@@ -1101,6 +1211,446 @@ class PocketViewModel(application: Application) : AndroidViewModel(application) 
     /** 某会话是否运行中（core 的 runningOf）。 */
     fun runningOf(sessionId: String): Boolean = store.runningOf(sessionId)
 
+    // ------------------------------------------------------------------
+    // v1.4.0 网页遥控（契约 §4 / §5.15.6）—— WebTunnel + LoopbackProxy 接线
+    //
+    // 口径：
+    //  - 长生命周期对象只在 VM 层创建；Composable 只 collectAsState + 调方法。
+    //  - 只在前台且页面可见时运行：ON_START → openSession + proxy.start；ON_STOP → proxy.stop + closeSession。
+    //  - 所有控制命令走单消费者队列（webCmds）：先停旧（web.close）再开新（web.session），
+    //    不在 UI 层拼任何 JSON、不触碰 bearer。
+    //  - 不可用判定带链路代次；generation 递增后旧代次标记自动失效、入口重新判定。
+    // ------------------------------------------------------------------
+
+    /** 网页遥控控制命令（单消费者顺序处理）。 */
+    private enum class WebCmd { FOREGROUND, RETRY, BACKGROUND, LEAVE }
+
+    private val webCmds = Channel<WebCmd>(Channel.UNLIMITED)
+    private val webLock = Any()
+
+    /** 当前链路的 Web 隧道（仅页面会话期间存在；离开/退后台即 dispose）。 */
+    private var webTunnel: WebTunnel? = null
+
+    /** 当前回环代理（仅页面会话期间存在；退后台/离开即 stop）。 */
+    private var webProxy: LoopbackProxy? = null
+
+    /**
+     * 不可变静态资源缓存（契约 §5.15.6「不可变静态资源缓存（客户端优化，可选）」）：
+     * 跨页面会话持有并落盘到 `<filesDir>/web-asset-cache/`（core 内原子写 + CRC32 + 懒加载），
+     * 进程重启后的首次加载也能命中；任何 fs 错误由 core 静默降级为内存缓存。
+     */
+    private val webAssetCache: WebAssetCache by lazy {
+        WebAssetCache(storageDir = File(getApplication<Application>().filesDir, "web-asset-cache"))
+    }
+
+    /** 本次启动/运行尝试的 Job（包含 proxy.unavailable / tunnel.unavailable 的收集子协程）。 */
+    private var webAttemptJob: Job? = null
+    private var webPageAttached = false
+    private var webPageForeground = false
+    private var webFirstLoadLogged = false
+    private val webBlockedCount = AtomicLong(0)
+
+    private val _webRemoteState = MutableStateFlow<WebRemoteState>(WebRemoteState.Idle)
+
+    /** 网页遥控页状态机（Idle / Starting / Ready / Failed / Disconnected）。 */
+    val webRemoteState: StateFlow<WebRemoteState> = _webRemoteState.asStateFlow()
+
+    private val _webPageError = MutableStateFlow<String?>(null)
+
+    /** WebView 主文档加载失败类别（如 `http-502` / `net-timeout`）；null = 正常。 */
+    val webPageError: StateFlow<String?> = _webPageError.asStateFlow()
+
+    private val _webPageLoading = MutableStateFlow(false)
+
+    /** 主文档是否正在加载（onPageStarted → onPageFinished）。 */
+    val webPageLoading: StateFlow<Boolean> = _webPageLoading.asStateFlow()
+
+    /** 「本链路代次被判不可用」的链路代次（-1 = 无）。 */
+    private val _webUnavailableGen = MutableStateFlow(-1L)
+
+    /** 本链路代次被判不可用的原因（六种 web-unavailable 或 unauthorized）。 */
+    private val _webUnavailableReason = MutableStateFlow<String?>(null)
+
+    /**
+     * 首页「网页遥控」入口可见性（契约 §5.15.6 入口与回落）：
+     * 仅当链路在线、中继 caps 含 `volatile`、且**本链路代次**未被判不可用时显示。
+     * 入口按 [DshrcLink.generation] 重新判定：不可用标记带上代次，链路重置后 generation 递增，
+     * 旧代次的标记自然不再命中 → 换连接/重连后允许再次尝试。
+     */
+    val webRemoteEntryVisible: StateFlow<Boolean> = combine(
+        linkState, link.relayCaps, _webUnavailableGen, _webUnavailableReason
+    ) { state, caps, badGen, badReason ->
+        state == LinkState.ONLINE &&
+            caps.contains(Protocol.CAP_VOLATILE) &&
+            !(badReason != null && badGen == link.generation)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /**
+     * 页面运行期的链路 reset 监听（挂在当前 WebTunnel 上；退后台/离开/失败即摘掉）：
+     * 链路断开 / 重连 / 配对轮换 → 立即 Disconnected（代理已由 core 自动停）；
+     * 重连后由前台回调 / 「重试」重新 openSession。
+     */
+    private val webUiResetListener: (String) -> Unit = { reason ->
+        val st = _webRemoteState.value
+        if (st is WebRemoteState.Starting || st is WebRemoteState.Ready) {
+            _webRemoteState.value = WebRemoteState.Disconnected
+            _webPageLoading.value = false
+            _webPageError.value = null
+            app.appendLog("web-remote reset: reason=${logToken(reason)}")
+        }
+    }
+
+    init {
+        viewModelScope.launch {
+            for (cmd in webCmds) handleWebCommand(cmd)
+        }
+    }
+
+    /** 网页遥控页进入前台（Lifecycle ON_START / 首次进入时已 STARTED）：建立前台会话。 */
+    fun webRemoteOnForeground() {
+        webPageAttached = true
+        webPageForeground = true
+        webCmds.trySend(WebCmd.FOREGROUND)
+    }
+
+    /** 网页遥控页退到后台（Lifecycle ON_STOP）：拆全部流 + web.close + 停代理 → Disconnected。 */
+    fun webRemoteOnBackground() {
+        webPageForeground = false
+        webCmds.trySend(WebCmd.BACKGROUND)
+    }
+
+    /** 页面「重试」：重新 openSession + proxy.start（新端口 / 新前缀）→ 新 URL 触发 loadUrl。 */
+    fun webRemoteRetry() {
+        if (!webPageAttached || !webPageForeground) return
+        app.appendLog("web remote: retry requested")
+        webCmds.trySend(WebCmd.RETRY)
+    }
+
+    /** 离开页面（DisposableEffect onDispose）：proxy.stop + 关会话 + 释放隧道并摘掉监听器。 */
+    fun webRemoteLeave() {
+        webPageAttached = false
+        webPageForeground = false
+        webCmds.trySend(WebCmd.LEAVE)
+    }
+
+    /** 单消费者：顺序处理网页遥控控制命令（先停旧、再开新，避免旧 web.close 误关新会话）。 */
+    private suspend fun handleWebCommand(cmd: WebCmd) {
+        when (cmd) {
+            WebCmd.FOREGROUND, WebCmd.RETRY -> {
+                if (!webPageAttached || !webPageForeground) return
+                when (_webRemoteState.value) {
+                    is WebRemoteState.Starting, is WebRemoteState.Ready -> return
+                    else -> {}
+                }
+                logWebProxyStats()
+                stopWebSession(next = null)
+                launchWebAttempt()
+            }
+
+            WebCmd.BACKGROUND -> {
+                app.appendLog("web remote: background -> stop")
+                logWebProxyStats()
+                stopWebSession(next = WebRemoteState.Disconnected)
+            }
+
+            WebCmd.LEAVE -> {
+                logWebProxyStats()
+                stopWebSession(next = WebRemoteState.Idle)
+            }
+        }
+    }
+
+    /**
+     * 停掉当前尝试与传输（幂等）：取消收集协程 → proxy.stop（拆全部流 + web.close + 关监听/连接）
+     * → 摘 reset 监听 → tunnel.closeSession 兜底 → tunnel.dispose（摘链路监听 + 停定时线程）。
+     */
+    private suspend fun stopWebSession(next: WebRemoteState?) {
+        val job = webAttemptJob
+        webAttemptJob = null
+        job?.cancelAndJoin()
+        val p: LoopbackProxy?
+        val t: WebTunnel?
+        synchronized(webLock) {
+            p = webProxy
+            t = webTunnel
+            webProxy = null
+            webTunnel = null
+        }
+        if (p != null || t != null) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { p?.stop() }
+                runCatching { t?.removeResetListener(webUiResetListener) }
+                runCatching { t?.closeSession() }
+                runCatching { t?.dispose() }
+            }
+        }
+        _webPageLoading.value = false
+        _webPageError.value = null
+        webFirstLoadLogged = false
+        if (next != null) _webRemoteState.value = next
+    }
+
+    /** 启动一次网页会话（异步；状态经 StateFlow 推进）。 */
+    private fun launchWebAttempt() {
+        webAttemptJob?.cancel()
+        webAttemptJob = viewModelScope.launch {
+            _webPageLoading.value = false
+            _webPageError.value = null
+            webFirstLoadLogged = false
+            val gen = link.generation
+            val badReason = _webUnavailableReason.value
+            if (badReason != null && _webUnavailableGen.value == gen) {
+                // 本链路代次已判不可用：保持 Failed，不再重试 web.session（首页入口也已隐藏）
+                _webRemoteState.value = WebRemoteState.Failed(badReason)
+                return@launch
+            }
+            if (linkState.value != LinkState.ONLINE) {
+                _webRemoteState.value = WebRemoteState.Disconnected
+                return@launch
+            }
+            _webRemoteState.value = WebRemoteState.Starting
+            app.appendLog("web remote: starting")
+            val t = WebTunnel(link)
+            t.addResetListener(webUiResetListener)
+            synchronized(webLock) { webTunnel = t }
+            var p: LoopbackProxy? = null
+            try {
+                // 契约 §5.15.1：只有中继 caps 含 volatile 才发 web.session；不满足抛 relay-no-volatile（不发帧）
+                t.openSession()
+                ensureActive()
+                // 宿主身份 = 当前活动远程档案的配对 channel；拿不到则空串 → 缓存禁用（不拿 port/origin 兜底）。
+                val hostIdentity = activeRemote.value?.channel?.trim().orEmpty()
+                p = LoopbackProxy(t, assetCache = webAssetCache, hostIdentity = hostIdentity)
+                synchronized(webLock) { webProxy = p }
+                withContext(Dispatchers.IO) { p.start() }
+                ensureActive()
+                // 运行期不可用信号（契约 §5.15.6）：只记原因字符串 + 置 Failed + 隐藏入口
+                launch {
+                    t.unavailable.collect { reason ->
+                        if (reason != null) {
+                            app.appendLog("web-remote tunnel unavailable: reason=${logToken(reason)}")
+                            markWebUnavailable(reason)
+                        }
+                    }
+                }
+                launch {
+                    p.unavailable.collect { reason ->
+                        if (reason != null) {
+                            app.appendLog("web-remote proxy unavailable: reason=${logToken(reason)}")
+                            markWebUnavailable(reason)
+                        }
+                    }
+                }
+                _webRemoteState.value = WebRemoteState.Ready(p.baseUrl)
+                app.appendLog("web remote: ready (loopback proxy)")
+                logWebProxyStats()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WebTunnelUnavailableException) {
+                // 只有仍是本次启动（未被链路 reset 置 Disconnected）才判本代次不可用
+                if (_webRemoteState.value is WebRemoteState.Starting) {
+                    markWebUnavailable(e.reason)
+                }
+                releaseWebAttempt(t, p)
+            } catch (e: Exception) {
+                val reason = classifyWebError(e, p != null)
+                releaseWebAttempt(t, p)
+                // 链路 reset 监听可能已把状态置为 Disconnected：不要用 Failed 覆盖
+                if (_webRemoteState.value is WebRemoteState.Starting) {
+                    _webRemoteState.value = WebRemoteState.Failed(reason)
+                    app.appendLog("web remote: failed reason=${logToken(reason)}")
+                    logWebProxyStats()
+                }
+            }
+        }
+    }
+
+    /** 失败路径清理本次尝试的代理/隧道（不发 abort；语义同 stop；身份校验避免误碰新尝试）。 */
+    private suspend fun releaseWebAttempt(t: WebTunnel, p: LoopbackProxy?) {
+        synchronized(webLock) {
+            if (webTunnel === t) webTunnel = null
+            if (p != null && webProxy === p) webProxy = null
+        }
+        withContext(NonCancellable + Dispatchers.IO) {
+            runCatching { p?.stop() }
+            runCatching { t.removeResetListener(webUiResetListener) }
+            runCatching { t.closeSession() }
+            runCatching { t.dispose() }
+        }
+    }
+
+    /** 本链路代次判不可用（六种 web-unavailable / unauthorized）：隐藏入口 + 一次性提示 + Failed。 */
+    private fun markWebUnavailable(reason: String) {
+        val gen = link.generation
+        val already = _webUnavailableGen.value == gen && _webUnavailableReason.value != null
+        _webUnavailableGen.value = gen
+        _webUnavailableReason.value = reason
+        _webPageLoading.value = false
+        _webPageError.value = null
+        _webRemoteState.value = WebRemoteState.Failed(reason)
+        if (!already) {
+            app.appendLog("web-remote unavailable: reason=${logToken(reason)}")
+            // 一次性提示：回首页时由 SessionsScreen 的 Snackbar 消费；原生 UI 始终兜底
+            _messages.trySend("网页遥控不可用：${describeWebRemoteReason(reason)}（$reason）")
+        }
+    }
+
+    /** 异常 → 失败分类码（不把异常原文写进状态/日志，避免泄漏非预期内容）。 */
+    private fun classifyWebError(e: Throwable, proxyCreated: Boolean): String = when {
+        proxyCreated && (e is java.io.IOException || e is TunnelException) -> "proxy-start-failed"
+        e is LinkException && e.message.orEmpty().contains("timeout", ignoreCase = true) -> "web-session-timeout"
+        e is LinkException -> "web-session-failed"
+        else -> "web-session-failed"
+    }
+
+    /** 日志 token 脱敏：只允许短的安全字符集，其余记 "other"。 */
+    private fun logToken(raw: String?): String {
+        if (raw.isNullOrEmpty()) return "none"
+        return if (Regex("^[A-Za-z0-9_.:-]{1,80}$").matches(raw)) raw else "other"
+    }
+
+    /**
+     * 安全统计写日志（Lead 端到端诊断用；契约 §5.15.7）：
+     * 只含计数、abort reason 键、以及 core 提供的 `rejectedPaths`（只到 `?` 之前）；
+     * **绝不**含 bearer、请求头原文、请求体、响应体、query。
+     */
+    private fun logWebProxyStats() {
+        val p = synchronized(webLock) { webProxy }
+        val stats = if (p != null) runCatching { p.stats() }.getOrNull() else null
+        if (stats == null) return
+        val aborts = if (stats.aborts.isEmpty()) {
+            "-"
+        } else {
+            stats.aborts.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" }
+        }
+        val rejected = if (stats.rejectedPaths.isEmpty()) {
+            "-"
+        } else {
+            stats.rejectedPaths.joinToString(" | ") { sanitizeLogPath(it) }
+        }
+        app.appendLog(
+            "web-remote stats: requests=${stats.requests} gateRejected=${stats.gateRejected}" +
+                " replays=${stats.replays} aborts={$aborts} bytesUp=${stats.bytesUp} bytesDown=${stats.bytesDown}" +
+                " activeStreams=${stats.activeStreams} queued=${stats.queued}" +
+                " activeConnections=${stats.activeConnections}" +
+                " cacheHits=${stats.cacheHits} cacheStores=${stats.cacheStores} cacheBytes=${stats.cacheBytes}" +
+                " rejectedPaths=[$rejected]"
+        )
+    }
+
+    /** 被拒路径二次净化：只保留可打印字符、单行、≤200 字符（不含 query；core 已截断到 ? 之前）。 */
+    private fun sanitizeLogPath(path: String): String =
+        path.filter { it.code in 0x20..0x7e || it.code > 0x7f }.take(200)
+
+    // ---- WebView 回调入口（WebRemoteScreen.kt 调用；只传类别/状态码，不传 URL/头/体） ----
+
+    /** 当前回环代理端口（-1 = 尚无代理）。 */
+    private fun webRemoteProxyPort(): Int = synchronized(webLock) { webProxy?.port ?: -1 }
+
+    /** 当前回环代理前缀（仅供 URL 白名单校验；不得写日志）。 */
+    private fun webRemoteProxyPrefix(): String = synchronized(webLock) { webProxy?.prefix.orEmpty() }
+
+    /** 仅允许 `http://127.0.0.1:<proxyPort>/<prefix>/…`（契约 §5.15.6）。 */
+    internal fun isWebRemoteUrlAllowed(url: String?): Boolean =
+        isAllowedWebRemoteUrl(url, webRemoteProxyPort(), webRemoteProxyPrefix())
+
+    /**
+     * `shouldOverrideUrlLoading`：只允许回环代理前缀下的 URL；其它一律拦截（不导航、不外跳），
+     * 并记一条**不含 URL/query** 的被拒计数日志。
+     */
+    fun shouldBlockWebNavigation(url: String?): Boolean {
+        if (isWebRemoteUrlAllowed(url)) return false
+        val n = webBlockedCount.incrementAndGet()
+        app.appendLog("web-remote blocked navigation: count=$n kind=${blockedUrlKind(url)}")
+        return true
+    }
+
+    /**
+     * `shouldInterceptRequest`：非回环代理的 http(s) 子资源请求直接拒绝（只记计数/类别，不记 URL/query）。
+     * 非 http(s)（data: / blob: 等页面内资源）不拦截。
+     */
+    fun shouldBlockWebSubresource(url: String?): Boolean {
+        if (url.isNullOrEmpty()) return false
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return false
+        if (isWebRemoteUrlAllowed(url)) return false
+        val n = webBlockedCount.incrementAndGet()
+        app.appendLog("web-remote blocked subresource: count=$n kind=${blockedUrlKind(url)}")
+        return true
+    }
+
+    /** 被拒 URL 的粗分类（只含 scheme / 是否回环 / 是否外网；绝不带 path/query/prefix）。 */
+    private fun blockedUrlKind(url: String?): String {
+        if (url.isNullOrEmpty()) return "empty"
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return "unparseable"
+        val scheme = (uri.scheme ?: "").lowercase()
+        if (scheme != "http" && scheme != "https") return "scheme=" + logToken(scheme)
+        if (uri.host == "127.0.0.1") return "loopback-other"
+        return "external-http"
+    }
+
+    /** onPageStarted：主文档开始加载。 */
+    fun onWebPageStarted() {
+        _webPageError.value = null
+        _webPageLoading.value = true
+        webFirstLoadLogged = false
+    }
+
+    /**
+     * onPageFinished：主文档加载完成且无主文档错误 → 首次加载完成时记一条安全统计
+     * （`web-remote stats: …`；Lead 诊断 DSH Web 壳是否发根绝对路径请求）。
+     */
+    fun onWebPageFinished() {
+        _webPageLoading.value = false
+        if (_webRemoteState.value !is WebRemoteState.Ready) return
+        if (_webPageError.value != null) return
+        if (webFirstLoadLogged) return
+        webFirstLoadLogged = true
+        app.appendLog("web-remote page loaded")
+        logWebProxyStats()
+    }
+
+    /** 主文档失败：只记错误类别/状态码（不记 URL/头/体/query），并记一条安全统计。 */
+    fun onWebPageLoadError(category: String) {
+        _webPageLoading.value = false
+        _webPageError.value = category
+        webFirstLoadLogged = false
+        app.appendLog("web-remote page load failed: category=${logToken(category)}")
+        logWebProxyStats()
+    }
+
+    /** onReceivedError：主帧 → 页面加载失败；子资源 → 只记类别。 */
+    fun onWebReceivedError(errorCode: Int, mainFrame: Boolean) {
+        val category = webErrorCategory(errorCode)
+        if (!mainFrame) {
+            app.appendLog("web-remote subresource error: category=$category")
+            return
+        }
+        onWebPageLoadError("net-$category")
+    }
+
+    /** onReceivedHttpError：只记状态码；主帧且 ≥400 → 页面加载失败（不记响应头/体）。 */
+    fun onWebReceivedHttpError(statusCode: Int, mainFrame: Boolean) {
+        if (!mainFrame) {
+            app.appendLog("web-remote subresource http error: status=$statusCode")
+            return
+        }
+        if (statusCode >= 400) {
+            onWebPageLoadError("http-$statusCode")
+        } else {
+            app.appendLog("web-remote main http status: status=$statusCode")
+        }
+    }
+
+    /**
+     * WebChromeClient.onConsoleMessage：只接收 ERROR/WARNING 的 level + 已截断（≤200 字符）消息；
+     * 页面 console 可能含用户内容——日志口径见 AGENTS（不得含头/体/bearer）。
+     */
+    fun logWebConsole(level: String, truncatedMessage: String) {
+        app.appendLog("web-remote console $level: $truncatedMessage")
+    }
+
     /** 抛出一次性提示。 */
     fun notify(message: String) {
         _messages.trySend(message)
@@ -1131,6 +1681,28 @@ class PocketViewModel(application: Application) : AndroidViewModel(application) 
         val p = activeRemote.value ?: return "未配置"
         val n = p.name.trim()
         return if (n.isNotEmpty()) n else "未配置"
+    }
+
+    /**
+     * VM 销毁兜底：停代理、关会话、释放隧道并摘掉链路监听（不能只依赖页面 onDispose）。
+     * 同步执行（此时 viewModelScope 已取消，不能再挂起）。
+     */
+    override fun onCleared() {
+        super.onCleared()
+        runCatching { webCmds.close() }
+        webAttemptJob = null
+        val p: LoopbackProxy?
+        val t: WebTunnel?
+        synchronized(webLock) {
+            p = webProxy
+            t = webTunnel
+            webProxy = null
+            webTunnel = null
+        }
+        runCatching { p?.stop() }
+        runCatching { t?.removeResetListener(webUiResetListener) }
+        runCatching { t?.closeSession() }
+        runCatching { t?.dispose() }
     }
 
     companion object {

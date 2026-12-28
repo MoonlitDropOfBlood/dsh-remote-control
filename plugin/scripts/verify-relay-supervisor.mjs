@@ -949,7 +949,19 @@ function stubEntry() {
     /void supervisor\.dispose\(\);[\s\S]{0,200}?HOST_STATES\.delete\(ctx\);/.test(src),
   );
   // M32：卸载走 dispose 而非 stop（S4 语义——stop 后在途 ensure 仍会 spawn）
-  check("接线：卸载清理走 dispose（不是 stop）", /ctx\.effect\(\(\) => \(\) => \{[\s\S]{0,400}?supervisor\.dispose\(\)/.test(src));
+  // 用「整块卸载 effect」判定，而不是「effect 开头 400 字符内」那种窗口正则：
+  // 块里现在还有 Web 隧道的 detach 等清理与注释（v1.4.0），窗口会因注释变长而误红。
+  // 判据收紧为：找到含 stopLink() + HOST_STATES.delete(ctx) 的那一块，里面必须是
+  // supervisor.dispose() 且**没有** supervisor.stop()（把 dispose 改成 stop 立刻红）。
+  {
+    const blocks = [...src.matchAll(/ctx\.effect\(\(\) => \(\) => \{([\s\S]*?)\n {2}\}\);/g)].map((m) => m[1]);
+    const unload = blocks.find((b) => b.includes("stopLink()") && b.includes("HOST_STATES.delete(ctx)")) ?? "";
+    check(
+      "接线：卸载清理走 dispose（不是 stop）",
+      unload.includes("supervisor.dispose()") && !unload.includes("supervisor.stop()"),
+      unload.slice(0, 160),
+    );
+  }
   // M33：看门狗 tick 的**第一条有效语句**就是判定（插了提前 return 也不行）
   {
     const mm = src.match(/state\.relayWatchdog = setInterval\(\(\) => \{([\s\S]*?)\}, 15_000\)/);

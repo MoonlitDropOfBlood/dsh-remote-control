@@ -29,6 +29,11 @@
       "name": "session_detail",
       "pageSourceFile": "src/main/ets/_generated/hrouter/SessionDetailPageGeneratedWrapper.ets",
       "buildFunction": "generatedHRouterSessionDetailPageBuilder"
+    },
+    {
+      "name": "web_remote",
+      "pageSourceFile": "src/main/ets/_generated/hrouter/WebRemotePageGeneratedWrapper.ets",
+      "buildFunction": "generatedHRouterWebRemotePageBuilder"
     }
   ]
 }

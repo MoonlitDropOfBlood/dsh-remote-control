@@ -16,6 +16,7 @@ import { SYSTEM_BAR_TRANSPARENT } from '../model/theme';
 import { parsePushIntent, PushIntentTarget, pushKit } from '../model/push';
 import { sessionStore } from '../model/sessionstore';
 import { dshrcLink } from '../model/link';
+import { webRemote } from '../model/webremote';
 
 const TAG = 'dshrc-ability';
 
@@ -23,6 +24,8 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // 文件日志（@duke/logan-ext）必须在任何 logDshrc 之前初始化；失败自动降级为纯 hilog。
     initLogger(this.context);
+    // 网页静态资源缓存持久化目录（<filesDir>/web-asset-cache）；仅绑定，首次使用才懒加载。
+    webRemote.attachContext(this.context);
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {
@@ -118,6 +121,9 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     logDshrc(TAG, 'info', 'Ability onForeground');
+    // v1.4.0（契约 §5.15.6）：网页遥控页在前台时重新 web.session + 启动回环代理，
+    // 页面收到新代理 URL 后重载（退后台时已拆全部流并停代理）。
+    webRemote.onAppForeground();
     // v1.3.1：回前台先做一次权威对账（session.list → 活动会话最新页）。
     // 后台冻结期间 turn.end 等收尾事件可能丢失，而套接字常常「看起来还在线」→
     // kickReconnect 不会触发重连，于是没有任何对账；已结束回合的残留直播步骤
@@ -130,6 +136,8 @@ export default class EntryAbility extends UIAbility {
 
   onBackground(): void {
     logDshrc(TAG, 'info', 'Ability onBackground');
+    // v1.4.0（契约 §5.15.6）：App 退后台立即拆全部流、发 web.close、停代理。
+    webRemote.onAppBackground();
     // 进后台强制落盘：真机崩溃/被杀时缓冲日志不丢。
     flushLogs();
   }

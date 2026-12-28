@@ -35,6 +35,8 @@
     { "name": "fill_pressed", "value": "#1417181C" },
     { "name": "scrim", "value": "#6617181C" },
 
-    { "name": "image_viewer_bg", "value": "#000000" }
+    { "name": "image_viewer_bg", "value": "#000000" },
+
+    { "name": "web_shell_bg", "value": "#FFFFFF" }
   ]
 }

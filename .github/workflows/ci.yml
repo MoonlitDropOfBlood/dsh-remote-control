@@ -66,21 +66,45 @@ jobs:
       - name: verify-session-state
         run: node scripts/verify-session-state.mjs
       # verify-host-api：插件对**真实 DSH 宿主 API** 的假设（v1.3.0 的
-      # inbox/todos/goal/userQuestions 投影与服务形状）。mock host 测不出这类
-      # 「宿主形状变了」的问题——必须对着真宿主包源码核对。
+      # inbox/todos/goal/userQuestions 投影与服务形状 + v1.4.0 Web 隧道的
+      # webServer / connection.authentication / owner Peer / typert owner / remote-access）。
+      # mock host 测不出这类「宿主形状变了」的问题——必须对着真宿主包源码核对。
       # 版本必须钉住：npm 的 latest 标签还停在旧版（0.0.1-rc.x），
       # 装 latest 会因为宿主早于投影功能而误报 FAIL。
-      - name: verify-host-api
+      # 脚本对运行时里**找不到的包直接 FAIL**（不是跳过），所以它断言的每个包都必须装上：
+      # v1.4.0 新增的 4 个包（host-webserver / client-connection / typert-protocol /
+      # api-remote-access）没装就会红（2026-12-28 发版当天踩过；本地对着完整 DSH 安装是 72 项全过）。
+      # 两代命名各跑一遍：0.4 是 `connection:authentication`，≤0.3 是 `connection.authentication`。
+      - name: verify-host-api（0.4 命名）
         run: |
-          mkdir -p /tmp/hostapi && cd /tmp/hostapi
+          mkdir -p /tmp/hostapi04 && cd /tmp/hostapi04
+          npm init -y >/dev/null 2>&1
+          npm i --silent --no-audit --no-fund --legacy-peer-deps \
+            "@deepseek-ai/dsh-goal@0.4.0-rc.1" \
+            "@deepseek-ai/dsh-tool-todo@0.4.0-rc.1" \
+            "@deepseek-ai/dsh-user-questions@0.4.0-rc.1" \
+            "@deepseek-ai/dsh-agent-loop@0.4.0-rc.1" \
+            "@deepseek-ai/dsh-host-webserver@0.4.0-rc.1" \
+            "@deepseek-ai/dsh-client-connection@0.4.0-rc.1" \
+            "@deepseek-ai/dsh-typert-protocol@0.4.0-rc.1" \
+            "@deepseek-ai/dsh-api-remote-access@0.4.0-rc.1"
+          cd "$GITHUB_WORKSPACE/plugin"
+          DSH_RUNTIME=/tmp/hostapi04/node_modules node scripts/verify-host-api.mjs
+      - name: verify-host-api（≤0.3 命名）
+        run: |
+          mkdir -p /tmp/hostapi03 && cd /tmp/hostapi03
           npm init -y >/dev/null 2>&1
           npm i --silent --no-audit --no-fund --legacy-peer-deps \
             "@deepseek-ai/dsh-goal@0.2.2-rc.1" \
             "@deepseek-ai/dsh-tool-todo@0.2.2-rc.1" \
             "@deepseek-ai/dsh-user-questions@0.2.2-rc.1" \
-            "@deepseek-ai/dsh-agent-loop@0.2.2-rc.1"
+            "@deepseek-ai/dsh-agent-loop@0.2.2-rc.1" \
+            "@deepseek-ai/dsh-host-webserver@0.3.0-rc.5" \
+            "@deepseek-ai/dsh-client-connection@0.3.0-rc.5" \
+            "@deepseek-ai/dsh-typert-protocol@0.3.0-rc.5" \
+            "@deepseek-ai/dsh-api-remote-access@0.3.0-rc.5"
           cd "$GITHUB_WORKSPACE/plugin"
-          DSH_RUNTIME=/tmp/hostapi/node_modules node scripts/verify-host-api.mjs
+          DSH_RUNTIME=/tmp/hostapi03/node_modules node scripts/verify-host-api.mjs
       - name: verify-relay-supervisor
         run: node scripts/verify-relay-supervisor.mjs
       - name: verify-pairing

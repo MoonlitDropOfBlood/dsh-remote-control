@@ -680,8 +680,13 @@ capabilities 有无降级、历史 files[]）；源码级断言（不直接塞 a
 
 - 本机跑：读 `%APPDATA%/DeepSeek Harness Desktop/dsh/node_modules`（或 `DSH_RUNTIME=` 指定）；
   **找不到宿主 → 打印 SKIP 并以 0 退出**（CI 无宿主也绿）。
-- CI 跑：`npm i` **钉住版本**（`0.2.2-rc.1`）——npm 的 `latest` 标签还停在旧版
-  （`dsh-goal@0.0.1-rc.1` 等，早于投影功能），装 latest 会**误报 FAIL**。
+- CI 跑：`npm i` **钉住版本**，两代宿主各跑一遍（v1.4.0 起）：
+  - **0.4 命名**：8 个包全钉 `0.4.0-rc.1`；
+  - **≤0.3 命名**：goal / tool-todo / user-questions / agent-loop 钉 `0.2.2-rc.1`，
+    Web 隧道用的 host-webserver / client-connection / typert-protocol / api-remote-access 钉 `0.3.0-rc.5`。
+  npm 的 `latest` 标签还停在旧版（`dsh-goal@0.0.1-rc.1` 等，早于投影功能），装 latest 会**误报 FAIL**。
+  ⚠️ 脚本对运行时里**找不到的包直接 FAIL**（不跳过），它断言的每个包都必须装上——v1.4.0 新增的
+  4 个包一度没装 → 2026-12-28 发版当天 main 的 CI 红（本地对着完整 DSH 安装是 72 项全过）。
 - 结论：v1.3.0 的宿主侧接线已按真宿主逐项核对过（投影 key/state、服务方法签名、CAS ref、
   错误码、答案 schema、activation 位置），mock 与真宿主**一致**。
 
